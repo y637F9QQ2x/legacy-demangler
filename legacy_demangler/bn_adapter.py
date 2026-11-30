@@ -1,0 +1,1507 @@
+"""Binary Ninja adapter for Legacy Demangler.
+
+Only this module and :mod:`.plugin` import ``binaryninja``.  The adapter
+reads symbols and settings, renames symbols and applies types with results
+from :mod:`.core`, records what it changed so it can be reverted, and
+provides the class that plugs the demanglers into Binary Ninja's
+``Demangler`` interface.
+"""
+
+from __future__ import annotations
+
+import collections
+import functools
+import re
+import threading
+import time
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+
+import binaryninja as bn
+
+from .core import state as state_codec
+from .core.declarator import FUNDAMENTALS, Array, Function, MemberPointer, Named, Pointer, Type
+from .core.delphi import with_known_classes
+from .core.detector import CPP_RUNTIME_NAMES, VoteTally, candidates, choose, family_of, plausible_for_automatic
+from .core.errors import Cancelled, StateError
+from .core.model import (
+    CC_CDECL,
+    CC_FASTCALL,
+    CC_MSFASTCALL,
+    CC_STDCALL,
+    CC_WATCALL,
+    BORLAND,
+    DELPHI,
+    GNU_V2,
+    KIND_DATA,
+    SCHEMES,
+    Demangled,
+    Signature,
+    split_qualified,
+)
+from .core.options import AUTO, KEEP, SETTINGS, STRIP, Options
+from .core.plan import Survey, candidates_for, resolve, survey
+from .core.reader import MAX_SYMBOL_LENGTH
+from .core.report import (
+    STATUS_CURRENT,
+    STATUS_OTHER,
+    STATUS_REDEMANGLE,
+    STATUS_RENAME,
+    STATUS_USER,
+    ReportRow,
+    render_candidates,
+    render_markdown,
+    render_text,
+)
+
+__all__ = [
+    "LOGGER_NAME",
+    "STATE_KEY",
+    "ApplySummary",
+    "HereResult",
+    "RevertSummary",
+    "automatic_name",
+    "binary_context",
+    "collect_report",
+    "demangle_symbol_at",
+    "demangle_symbols",
+    "demangler_class",
+    "describe_name",
+    "get_logger",
+    "has_mangled_symbol_at",
+    "has_state",
+    "load_state",
+    "mangled_name_at",
+    "options_for_view",
+    "read_options",
+    "revert",
+    "session_lock",
+    "to_bn_type",
+]
+
+LOGGER_NAME = "Legacy Demangler"
+STATE_KEY = "legacy_demangler.state"
+DEMANGLER_NAME = "LegacyDemangler"
+#: Suffixes Binary Ninja appends to symbol names (import address table entries).
+NAME_SUFFIXES = ("", "@IAT")
+#: Symbols examined per operation at most (protects the UI on huge views).
+MAX_SYMBOLS = 5_000_000
+#: Symbols renamed between cancellation checks and progress reports.
+APPLY_CHECK_INTERVAL = 512
+AUTOMATIC_CACHE_SIZE = 8192
+#: Seconds the automatic demangler keeps the settings it read.
+OPTIONS_TTL = 2.0
+#: Open files whose automatic-demangling votes are kept.
+MAX_SESSIONS = 32
+#: Distinct names per file that vote in automatic mode.
+MAX_SESSION_NAMES = 2_000_000
+
+# Symbol classes (see _classify).
+RAW = "raw"  # auto-defined, never demangled
+AUTOMATIC = "automatic"  # auto-defined, named by this plugin's automatic demangler
+PLUGIN = "plugin"  # renamed by a Legacy Demangler command and unchanged since
+USER = "user"  # user-defined (or renamed by the plugin and changed since)
+OTHER = "other"  # auto-defined, named by something else (debug info, another demangler)
+
+ProgressCallback = Callable[[str], None]
+CancelCallback = Callable[[], bool]
+
+_locks: Dict[Any, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+# --------------------------------------------------------------------- logging
+
+
+class _ModuleLogger:
+    """Fallback when ``binaryninja.log.Logger`` is unavailable."""
+
+    def log_debug(self, message: str) -> None:
+        bn.log_debug(message, LOGGER_NAME)
+
+    def log_info(self, message: str) -> None:
+        bn.log_info(message, LOGGER_NAME)
+
+    def log_warn(self, message: str) -> None:
+        bn.log_warn(message, LOGGER_NAME)
+
+    def log_error(self, message: str) -> None:
+        bn.log_error(message, LOGGER_NAME)
+
+
+def get_logger(bv: Any = None) -> Any:
+    """A logger tagged with this plugin's name (and the view's session, if any)."""
+    try:
+        session = getattr(getattr(bv, "file", None), "session_id", 0) or 0
+        return bn.log.Logger(int(session), LOGGER_NAME)
+    except Exception:
+        return _ModuleLogger()
+
+
+def session_lock(bv: Any) -> threading.Lock:
+    """One lock per open file, so two operations never modify a view at once."""
+    key = getattr(getattr(bv, "file", None), "session_id", None)
+    if key is None:
+        key = id(bv)
+    with _locks_guard:
+        lock = _locks.get(key)
+        if lock is None:
+            lock = _locks[key] = threading.Lock()
+        return lock
+
+
+# -------------------------------------------------------------------- settings
+
+
+def _safe(producer: Callable[[], Any], default: Any = None) -> Any:
+    try:
+        return producer()
+    except Exception:
+        return default
+
+
+def read_options(resource: Any = None) -> Options:
+    """Current options from Binary Ninja's settings (defaults for anything unreadable).
+
+    ``resource`` (a view) selects that file's and its project's settings.
+    """
+    values: Dict[str, Any] = {}
+    try:
+        settings = bn.Settings()
+    except Exception:
+        return Options()
+    for key, properties in SETTINGS:
+        try:
+            if not settings.contains(key):
+                continue
+            if properties["type"] == "boolean":
+                values[key] = bool(settings.get_bool(key, resource) if resource is not None else settings.get_bool(key))
+            else:
+                values[key] = str(settings.get_string(key, resource) if resource is not None else settings.get_string(key))
+        except Exception:
+            continue
+    return Options.from_values(values)
+
+
+def _platform_name(platform: Any) -> Optional[str]:
+    name = _safe(lambda: platform.name)
+    return name if isinstance(name, str) else None
+
+
+def options_for_view(bv: Any, options: Optional[Options] = None) -> Options:
+    """``options`` (default: the settings for ``bv``) with the underscore choice made for its platform."""
+    base = options if options is not None else read_options(bv)
+    return base.for_platform(_platform_name(_safe(lambda: bv.platform)))
+
+
+_quick_options: Dict[Any, Tuple[float, Options]] = {}
+_quick_guard = threading.Lock()
+
+
+def _quick_options_for_view(bv: Any) -> Options:
+    """:func:`options_for_view`, reused for :data:`OPTIONS_TTL` seconds (for menu validity checks)."""
+    key = _safe(lambda: bv.file.session_id)
+    if key is None:
+        return options_for_view(bv)
+    now = time.monotonic()
+    with _quick_guard:
+        cached = _quick_options.get(key)
+        if cached is not None and now - cached[0] <= OPTIONS_TTL:
+            return cached[1]
+    options = options_for_view(bv)
+    with _quick_guard:
+        if len(_quick_options) > MAX_SESSIONS:
+            _quick_options.clear()
+        _quick_options[key] = (now, options)
+    return options
+
+
+# --------------------------------------------------------------------- symbols
+
+
+def _symbols(bv: Any, start: Optional[int] = None, length: Optional[int] = None) -> List[Any]:
+    if start is None:
+        found = _safe(lambda: bv.get_symbols(), [])
+    else:
+        found = _safe(lambda: bv.get_symbols(start, length), [])
+    symbols = list(found or [])
+    if len(symbols) > MAX_SYMBOLS:
+        get_logger(bv).log_warn(
+            f"the view has {len(symbols):,} symbols; only the first {MAX_SYMBOLS:,} are examined"
+        )
+        del symbols[MAX_SYMBOLS:]
+    return symbols
+
+
+def _raw_name(sym: Any) -> Optional[str]:
+    raw = _safe(lambda: sym.raw_name)
+    if not isinstance(raw, str) or not raw or len(raw) > MAX_SYMBOL_LENGTH:
+        return None
+    return raw
+
+
+def _name_suffix(sym: Any) -> Optional[str]:
+    """The suffix Binary Ninja added to an undemangled name, or ``None`` if it is not one."""
+    raw = _raw_name(sym)
+    short = _safe(lambda: sym.short_name)
+    if raw is None or not isinstance(short, str):
+        return None
+    for suffix in NAME_SUFFIXES:
+        if short == raw + suffix:
+            return suffix
+    return None
+
+
+def automatic_name(result: Demangled, include_parameters: bool) -> List[str]:
+    """Qualified-name components handed to Binary Ninja by the automatic demangler.
+
+    Always the components of the qualified name; with ``include_parameters``
+    the parameter list (and trailing qualifiers) is appended to the last one.
+    Return types and calling conventions are never part of the name.
+    """
+    components = list(result.components) or [result.name]
+    if include_parameters and result.parameters:
+        components[-1] += result.parameters
+    return components
+
+
+@functools.lru_cache(maxsize=65536)
+def _automatic_names(raw: str, strip: bool, extensions: bool) -> frozenset:
+    """Every name the automatic demangler can have given ``raw`` with these parsing flags."""
+    names: Set[str] = set()
+    for result in candidates(raw, SCHEMES, strip_underscore=strip, extensions=extensions):
+        names.update((result.full, result.name))
+        for parameters in (False, True):
+            components = automatic_name(result, parameters)
+            for separator in {result.separator, "::"}:
+                names.add(separator.join(components))
+    return frozenset(names)
+
+
+def _automatic_suffix(sym: Any, options: Optional[Options] = None) -> Optional[str]:
+    """The kept suffix if an auto symbol's name came from this plugin's automatic demangler.
+
+    The parsing flags of ``options`` are tried first (they were most likely
+    in effect when the binary was loaded), then the other combinations.
+    """
+    raw = _raw_name(sym)
+    if raw is None:
+        return None
+    current = [text for text in (_safe(lambda: sym.short_name), _safe(lambda: sym.full_name)) if isinstance(text, str)]
+    first = (options.strip_underscore, options.mw_extensions) if options is not None else (False, False)
+    flags = [first] + [combo for combo in ((False, False), (True, False), (False, True), (True, True)) if combo != first]
+    for strip, extensions in flags:
+        names = _automatic_names(raw, strip, extensions)
+        if not names:
+            continue
+        for suffix in reversed(NAME_SUFFIXES):
+            for text in current:
+                if text.endswith(suffix) and text[: len(text) - len(suffix)] in names:
+                    return suffix
+    return None
+
+
+def _entry_suffix(entry: state_codec.AppliedName) -> str:
+    for suffix in reversed(NAME_SUFFIXES):
+        if suffix and entry.short_name.endswith(suffix):
+            return suffix
+    return ""
+
+
+def _classify(
+    sym: Any, recorded: Mapping[Tuple[int, str], state_codec.AppliedName], options: Optional[Options] = None
+) -> Tuple[Optional[str], str]:
+    """``(class, suffix to keep)`` of a symbol; the class is ``None`` for symbols never touched."""
+    raw = _raw_name(sym)
+    if raw is None or _safe(lambda: sym.type) == bn.SymbolType.LocalLabelSymbol:
+        return None, ""
+    if not _safe(lambda: bool(sym.auto), False):
+        entry = recorded.get((_safe(lambda: int(sym.address), -1), raw))
+        if entry is not None and entry.renamed and _safe(lambda: sym.short_name) == entry.short_name:
+            return PLUGIN, _entry_suffix(entry)
+        return USER, ""
+    suffix = _name_suffix(sym)
+    if suffix is not None:
+        return RAW, suffix
+    suffix = _automatic_suffix(sym, options)
+    if suffix is not None:
+        return AUTOMATIC, suffix
+    return OTHER, ""
+
+
+def _make_symbol(sym: Any, result: Demangled, suffix: str) -> Any:
+    return bn.Symbol(
+        sym.type,
+        sym.address,
+        result.name + suffix,
+        result.full + suffix,
+        sym.raw_name,
+        _safe(lambda: sym.binding),
+        _safe(lambda: sym.namespace),
+        _safe(lambda: int(sym.ordinal), 0) or 0,
+    )
+
+
+def _unchanged(sym: Any, result: Demangled, suffix: str, kind: str = RAW, parameters: bool = True) -> bool:
+    """True if ``sym`` already has the name the plugin would give it.
+
+    A name from the automatic demangler also counts as unchanged when it is
+    the automatic rendering of the same demangling (``parameters``: the
+    Parameters in Automatically Demangled Names setting).
+    """
+    short = _safe(lambda: sym.short_name)
+    if short == result.name + suffix and _safe(lambda: sym.full_name) == result.full + suffix:
+        return True
+    if kind == AUTOMATIC:
+        return short == result.separator.join(automatic_name(result, parameters)) + suffix
+    return False
+
+
+class _Transaction:
+    """``bv.undoable_transaction()`` when available (one undo step per command)."""
+
+    def __init__(self, bv: Any) -> None:
+        self._context = None
+        factory = getattr(bv, "undoable_transaction", None)
+        if callable(factory):
+            self._context = factory()
+
+    @property
+    def undoable(self) -> bool:
+        return self._context is not None
+
+    def __enter__(self) -> "_Transaction":
+        if self._context is not None:
+            self._context.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        if self._context is not None:
+            return self._context.__exit__(exc_type, exc, tb)
+        return False
+
+
+class _Bulk:
+    """``bv.bulk_modify_symbols()`` when available."""
+
+    def __init__(self, bv: Any) -> None:
+        self._context = None
+        factory = getattr(bv, "bulk_modify_symbols", None)
+        if callable(factory):
+            self._context = factory()
+
+    def __enter__(self) -> None:
+        if self._context is not None:
+            self._context.__enter__()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        if self._context is not None:
+            return self._context.__exit__(exc_type, exc, tb)
+        return False
+
+
+# ----------------------------------------------------------------------- types
+
+
+class _Unsupported(Exception):
+    """The signature has no faithful Binary Ninja type."""
+
+
+_INTEGERS = {
+    "bool": (1, False),
+    "char": (1, True),
+    "signed char": (1, True),
+    "unsigned char": (1, False),
+    "short": (2, True),
+    "unsigned short": (2, False),
+    "int": (4, True),
+    "unsigned int": (4, False),
+    "long long": (8, True),
+    "unsigned long long": (8, False),
+    "__int64": (8, True),
+    "unsigned __int64": (8, False),
+    "__int128": (16, True),
+    "unsigned __int128": (16, False),
+}
+_SIZED_INTEGER = re.compile(r"(u?)int(\d{1,3})_t")
+_REGISTER_CONVENTIONS = {
+    CC_FASTCALL: ("register", "borland", "borland_fastcall", "borlandfastcall", "delphi", "pascal_register"),
+    CC_WATCALL: ("watcall", "watcom", "__watcall"),
+}
+
+
+class _TypeMapper:
+    def __init__(self, platform: Any, scheme: str) -> None:
+        self.platform = platform
+        self.arch = _safe(lambda: platform.arch)
+        self.scheme = scheme
+        self.address_size = int(_safe(lambda: self.arch.address_size, 4) or 4)
+        name = (_platform_name(platform) or "").lower()
+        self.windows = name.startswith(("windows", "efi", "dos"))
+        self.x86 = "x86" in name or "x86" in str(_safe(lambda: self.arch.name, ""))
+
+    # -- values ---------------------------------------------------------------------
+
+    def named(self, type_: Named) -> Any:
+        name = type_.name
+        const = "const" in type_.cv.split()
+        if name in FUNDAMENTALS:
+            return self._qualified(self.fundamental(name), const)
+        sized = _SIZED_INTEGER.fullmatch(name)
+        if sized is not None:
+            bits = int(sized.group(2))
+            if bits not in (8, 16, 32, 64, 128):
+                raise _Unsupported(name)
+            return self._qualified(bn.Type.int(bits // 8, not sized.group(1)), const)
+        if name == "__vec2x32float__":
+            return bn.Type.array(bn.Type.float(4), 2)
+        if not _is_type_name(name):
+            raise _Unsupported(name)
+        return bn.Type.named_type_reference(
+            bn.NamedTypeReferenceClass.ClassNamedTypeClass, bn.QualifiedName(list(split_qualified(name))), const=const
+        )
+
+    def fundamental(self, name: str) -> Any:
+        if name == "void":
+            return bn.Type.void()
+        if name == "bool":
+            return bn.Type.bool()
+        if name == "char":
+            return bn.Type.char()
+        if name == "wchar_t":
+            return bn.Type.wide_char(4 if self.scheme == GNU_V2 and not self.windows else 2)
+        if name in ("long", "unsigned long"):
+            width = 8 if self.address_size == 8 and not self.windows else 4
+            return bn.Type.int(width, name == "long")
+        if name in _INTEGERS:
+            width, signed = _INTEGERS[name]
+            return bn.Type.int(width, signed)
+        if name == "float":
+            return bn.Type.float(4)
+        if name == "double":
+            return bn.Type.float(8)
+        if name == "long double" and not self.x86:
+            return bn.Type.float(8)
+        raise _Unsupported(name)  # long double (x87, size differs per ABI), "..."
+
+    @staticmethod
+    def _qualified(type_: Any, const: bool) -> Any:
+        if not const:
+            return type_
+        try:
+            builder = type_.mutable_copy()
+            builder.const = True
+            return builder.immutable_copy()
+        except Exception:
+            return type_
+
+    def type(self, type_: Type, parameter: bool = False) -> Any:
+        if isinstance(type_, Named):
+            return self.named(type_)
+        if isinstance(type_, Pointer):
+            references = {"*": None, "&": "ReferenceReferenceType", "&&": "RValueReferenceType"}
+            if type_.token not in references:
+                raise _Unsupported(type_.token)  # far, huge and _seg pointers
+            target = type_.target
+            if isinstance(target, Array) and not target.size:
+                raise _Unsupported("pointer to an array of unknown size")
+            kwargs: Dict[str, Any] = {"const": "const" in type_.cv.split()}
+            reference = references[type_.token]
+            if reference is not None:
+                kwargs["ref_type"] = getattr(bn.ReferenceType, reference)
+            return bn.Type.pointer(self.arch, self.type(target), **kwargs)
+        if isinstance(type_, Array):
+            if parameter:
+                # An array parameter is a pointer to its first element.
+                return bn.Type.pointer(self.arch, self.type(type_.target))
+            if not type_.size:
+                raise _Unsupported("array of unknown size")
+            return bn.Type.array(self.type(type_.target), int(type_.size))
+        if isinstance(type_, Function):
+            return self.function(type_.parameters, type_.result, _NESTED_CONVENTIONS.get(type_.convention), None)
+        assert isinstance(type_, MemberPointer)
+        raise _Unsupported("pointer to member")
+
+    # -- functions ------------------------------------------------------------------
+
+    def function(
+        self, parameters: Sequence[Type], result: Optional[Type], convention: Optional[str], this: Optional[Any]
+    ) -> Any:
+        variadic = bool(parameters) and parameters[-1] == Named("...")
+        if variadic:
+            parameters = parameters[:-1]
+        if any(parameter == Named("...") for parameter in parameters):
+            raise _Unsupported("'...' before the last parameter")
+        if len(parameters) == 1 and parameters[0] == Named("void"):
+            parameters = ()
+        if any(_by_value_class(parameter) for parameter in parameters[:-1]):
+            # The name does not give the size of a class passed by value, so
+            # the location of every later parameter would be a guess.
+            raise _Unsupported("class passed by value before another parameter")
+        mapped = []
+        if this is not None:
+            mapped.append(bn.FunctionParameter(this, "this"))
+        mapped.extend(bn.FunctionParameter(self.type(parameter, parameter=True), "") for parameter in parameters)
+        if result is None:
+            returns = bn.Type.void().with_confidence(0)  # not encoded: let analysis decide
+        else:
+            returns = self.type(result)
+        count = len(parameters) + (this is not None)
+        cc = self.convention(convention, parameters, count, variadic)
+        return bn.Type.function(returns, mapped, cc, variadic)
+
+    def convention(self, convention: Optional[str], parameters: Sequence[Type], count: int, variadic: bool) -> Any:
+        if convention is None:
+            return None
+        if convention == CC_WATCALL and count == 0 and not variadic:
+            return None  # no arguments: every convention agrees
+        if not self.x86 or self.address_size != 4:
+            if convention == CC_CDECL:
+                return None
+            raise _Unsupported(convention)
+        if convention == CC_CDECL:
+            return _safe(lambda: self.platform.cdecl_calling_convention)
+        if convention == CC_STDCALL:
+            found = _safe(lambda: self.platform.stdcall_calling_convention)
+            if found is None:
+                raise _Unsupported(convention)
+            return found
+        if convention == CC_MSFASTCALL:
+            found = _safe(lambda: self.platform.fastcall_calling_convention)
+            if found is None:
+                raise _Unsupported(convention)
+            return found
+        names = _REGISTER_CONVENTIONS.get(convention)
+        if names is None:
+            raise _Unsupported(convention)  # __fortran, __interrupt
+        available = self._conventions()
+        for name in names:
+            if name in available:
+                return available[name]
+        if (
+            convention == CC_FASTCALL
+            and "regparm" in available
+            and not variadic
+            and count <= 3
+            and all(_register_sized(parameter) for parameter in parameters)
+        ):
+            # Borland's register convention passes the first three integer
+            # arguments in EAX, EDX and ECX, exactly like regparm(3).
+            return available["regparm"]
+        raise _Unsupported(convention)
+
+    def _conventions(self) -> Dict[str, Any]:
+        found: Dict[str, Any] = {}
+        for cc in _safe(lambda: list(self.platform.calling_conventions), []) or []:
+            name = _safe(lambda: str(cc.name))
+            if name:
+                found.setdefault(name.lower(), cc)
+        arch_conventions = _safe(lambda: dict(self.arch.calling_conventions), {}) or {}
+        for name, cc in arch_conventions.items():
+            found.setdefault(str(name).lower(), cc)
+        return found
+
+
+_NESTED_CONVENTIONS = {
+    None: None,
+    "__fastcall": CC_FASTCALL,
+    "__stdcall": CC_STDCALL,
+    "__msfastcall": CC_MSFASTCALL,
+    "__fortran": "fortran",
+    "__interrupt": "interrupt",
+}
+
+
+def _is_type_name(name: str) -> bool:
+    """A qualified class name (spaces only inside template arguments)."""
+    if not name or name.startswith(("::", "{")) or name.endswith("::"):
+        return False
+    depth = 0
+    for char in name:
+        if char in "<(":
+            depth += 1
+        elif char in ">)":
+            depth -= 1
+        elif char == " " and depth <= 0:
+            return False
+    return depth == 0
+
+
+def _by_value_class(type_: Type) -> bool:
+    """A class, structure or enumeration passed or returned by value (its size is not in the name)."""
+    return (
+        isinstance(type_, Named)
+        and type_.name not in FUNDAMENTALS
+        and _SIZED_INTEGER.fullmatch(type_.name) is None
+        and type_.name != "__vec2x32float__"
+    )
+
+
+def _register_sized(type_: Type) -> bool:
+    if isinstance(type_, Pointer):
+        return type_.token in ("*", "&")
+    if isinstance(type_, Array):
+        return True  # passed as a pointer
+    if isinstance(type_, Named):
+        return type_.name in ("bool", "char", "signed char", "unsigned char", "wchar_t", "short", "unsigned short",
+                              "int", "unsigned int", "long", "unsigned long")
+    return False
+
+
+def to_bn_type(result: Demangled, platform: Any, guess_prototypes: bool = False) -> Optional[Any]:
+    """The function prototype or variable type ``result`` describes, or ``None``.
+
+    ``None`` when the mangled name does not determine the type completely: the
+    scheme encodes no data type; a class-qualified function might be static
+    (so the presence of ``this`` is unknown); the compiler passes arguments the
+    name does not list (constructor and destructor flags, or the hidden result
+    pointer of a function returning a structure or class by value); a class
+    passed by value hides the location of the later parameters; or a type,
+    calling convention or memory model has no faithful equivalent on
+    ``platform``.
+
+    A function whose name does not encode the return type (Borland, Delphi,
+    non-template GNU v2 and CodeWarrior functions) may return a string,
+    interface or structure through a hidden argument, so it only gets a
+    prototype with ``guess_prototypes`` (the return type is then left to
+    analysis with confidence 0).
+    """
+    signature: Optional[Signature] = result.signature
+    if signature is None or platform is None or _safe(lambda: platform.arch) is None:
+        return None
+    mapper = _TypeMapper(platform, result.scheme)
+    try:
+        if result.kind == KIND_DATA:
+            if signature.variable is None:
+                return None
+            return mapper.type(signature.variable)
+        if signature.variable is not None or signature.member is None or signature.hidden_arguments:
+            return None
+        if signature.result is None:
+            if not guess_prototypes:
+                return None
+        elif _by_value_class(signature.result):
+            return None  # returned through a hidden pointer the name does not list
+        this = None
+        if signature.member:
+            if not signature.owner:
+                return None
+            owner = Named(signature.owner, signature.this_cv)
+            this = bn.Type.pointer(mapper.arch, mapper.named(owner))
+        return mapper.function(signature.parameters, signature.result, signature.convention, this)
+    except _Unsupported:
+        return None
+    except Exception:
+        return None
+
+
+def _type_text(type_: Any) -> str:
+    return str(_safe(lambda: str(type_), "") or "")
+
+
+# ----------------------------------------------------------------------- state
+
+
+def load_state(bv: Any) -> Tuple[List[state_codec.AppliedName], Dict[str, str]]:
+    """``(renamed symbols, binary preferences)`` recorded in the view; empty if none."""
+    try:
+        raw = bv.query_metadata(STATE_KEY)
+    except Exception:
+        return [], {}
+    try:
+        return state_codec.loads(raw), state_codec.load_preferences(raw)
+    except StateError as exc:
+        get_logger(bv).log_warn(f"ignoring the stored record: {exc}")
+        return [], {}
+
+
+def has_state(bv: Any) -> bool:
+    entries, _ = load_state(bv)
+    return bool(entries)
+
+
+def _save_state(bv: Any, entries: Sequence[state_codec.AppliedName], preferences: Mapping[str, str]) -> None:
+    if entries:
+        bv.store_metadata(STATE_KEY, state_codec.dumps(entries, preferences))
+    else:
+        _safe(lambda: bv.remove_metadata(STATE_KEY))
+
+
+def _recorded(entries: Iterable[state_codec.AppliedName]) -> Dict[Tuple[int, str], state_codec.AppliedName]:
+    return {entry.key: entry for entry in entries}
+
+
+# ---------------------------------------------------------------- operations
+
+
+@dataclass
+class ApplySummary:
+    examined: int = 0
+    renamed: int = 0
+    unchanged: int = 0
+    comments: int = 0
+    types: int = 0
+    replaced_automatic: int = 0
+    skipped_user: int = 0
+    skipped_other: int = 0
+    schemes_enabled: bool = True
+    by_scheme: Dict[str, int] = field(default_factory=dict)
+    preferences: Dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class RevertSummary:
+    restored: int = 0
+    changed_since: int = 0
+    comments: int = 0
+    types_removed: int = 0
+    types_kept: int = 0
+
+
+def _progress_adapter(progress: Optional[ProgressCallback]) -> Optional[Callable[[int, int], None]]:
+    if progress is None:
+        return None
+
+    def report(done: int, total: int) -> None:
+        percent = done * 100 // total if total else 100
+        progress(f"Legacy Demangler: reading names ({percent}%)")
+
+    return report
+
+
+_FUNCTION_SYMBOLS = ("FunctionSymbol", "LibraryFunctionSymbol")
+_DATA_SYMBOLS = ("DataSymbol",)
+
+
+def _symbol_kind(sym: Any) -> str:
+    sym_type = _safe(lambda: sym.type)
+    for name in _FUNCTION_SYMBOLS:
+        if sym_type == getattr(bn.SymbolType, name, None):
+            return "function"
+    for name in _DATA_SYMBOLS:
+        if sym_type == getattr(bn.SymbolType, name, None):
+            return "data"
+    if sym_type == getattr(bn.SymbolType, "ImportAddressSymbol", None):
+        return "import"
+    return ""
+
+
+def _planned_type(
+    bv: Any, sym: Any, result: Demangled, previous: Optional[state_codec.AppliedName], guess_prototypes: bool
+) -> Optional[Tuple[str, Any, Any]]:
+    """``(kind, type, target)`` the commands would apply to ``sym``, or ``None``.
+
+    ``kind`` is ``"function"`` (``target`` the function) or ``"data"``
+    (``target`` the address).  ``None`` when the name determines no type,
+    when the user set a type there (types an earlier run applied and nobody
+    changed since are replaced) or when the symbol already has that type.
+    """
+    kind = _symbol_kind(sym)
+    if not kind:
+        return None
+    platform = _safe(lambda: bv.platform)
+    type_ = to_bn_type(result, platform, guess_prototypes)
+    if type_ is None:
+        return None
+    address = sym.address
+    ours = previous.applied_type if previous is not None else None
+    if kind == "function":
+        if result.kind == KIND_DATA:
+            return None
+        func = _safe(lambda: bv.get_function_at(address))
+        if func is None:
+            return None
+        current = _type_text(func.type)
+        if _safe(lambda: bool(func.has_user_type), True):
+            if ours is None or ours[0] != "function" or current != ours[1]:
+                return None
+        if current and current == _type_text(type_):
+            return None
+        return "function", type_, func
+    if kind == "import":
+        if result.kind == KIND_DATA:
+            return None
+        arch = _safe(lambda: platform.arch)
+        type_ = bn.Type.pointer(arch, type_)
+    elif result.kind != KIND_DATA:
+        return None
+    var = _safe(lambda: bv.get_data_var_at(address))
+    if var is not None:
+        current = _type_text(var.type)
+        if not _safe(lambda: bool(var.auto_discovered), False):
+            if ours is None or ours[0] != "data" or current != ours[1]:
+                return None
+        if current and current == _type_text(type_):
+            return None
+    return "data", type_, address
+
+
+def _apply_type(
+    bv: Any, sym: Any, result: Demangled, previous: Optional[state_codec.AppliedName], guess_prototypes: bool
+) -> Optional[Tuple[str, str]]:
+    """Apply the type ``result`` describes (see :func:`_planned_type`); ``(kind, text)`` if applied."""
+    planned = _planned_type(bv, sym, result, previous, guess_prototypes)
+    if planned is None:
+        return None
+    kind, type_, target = planned
+    if kind == "function":
+        target.set_user_type(type_)
+        return "function", _type_text(target.type) or _type_text(type_)
+    bv.define_user_data_var(target, type_)
+    return "data", _type_text(type_)
+
+
+@dataclass
+class _Target:
+    sym: Any
+    result: Demangled
+    suffix: str
+    kind: str
+    entry: Optional[state_codec.AppliedName]
+    rename: bool = True
+
+
+def _plan(bv: Any, options: Options, progress: Optional[ProgressCallback], is_cancelled: Optional[CancelCallback]):
+    """``(symbols with their class, plan, recorded entries)`` for every symbol of ``bv``."""
+    entries, _ = load_state(bv)
+    recorded = _recorded(entries)
+    classified = []
+    for sym in _symbols(bv):
+        kind, suffix = _classify(sym, recorded, options)
+        if kind is not None:
+            classified.append((sym, kind, suffix))
+    plan = resolve((sym.raw_name for sym, _, _ in classified), options, _progress_adapter(progress), is_cancelled)
+    return classified, plan, entries, recorded
+
+
+def _status(kind: str, sym: Any, result: Demangled, suffix: str, options: Options) -> str:
+    if kind in (RAW, AUTOMATIC, PLUGIN) and _unchanged(sym, result, suffix, kind, options.automatic_parameters):
+        return STATUS_CURRENT
+    if kind == RAW or kind == PLUGIN:
+        return STATUS_RENAME
+    if kind == AUTOMATIC:
+        return STATUS_REDEMANGLE
+    if kind == USER:
+        return STATUS_USER
+    return STATUS_OTHER
+
+
+def _annotations_enabled(options: Options) -> bool:
+    return options.add_comments or options.apply_types
+
+
+def _record_entry(target: _Target, comment: Optional[str]) -> state_codec.AppliedName:
+    """The record of what a command did to ``target`` (its type is filled in later)."""
+    sym, result, suffix, previous = target.sym, target.result, target.suffix, target.entry
+    applied_type = previous.applied_type if previous is not None else None
+    if target.rename:
+        return state_codec.AppliedName(
+            sym.address, sym.raw_name, result.name + suffix, result.full + suffix, result.scheme, comment, applied_type
+        )
+    if previous is not None and previous.renamed:
+        short, full = previous.short_name, previous.full_name
+    else:
+        short = _safe(lambda: sym.short_name, "") or result.name + suffix
+        full = _safe(lambda: sym.full_name, "") or result.full + suffix
+    return state_codec.AppliedName(
+        sym.address,
+        sym.raw_name,
+        short,
+        full,
+        result.scheme,
+        comment,
+        applied_type,
+        renamed=previous.renamed if previous is not None else False,
+    )
+
+
+def _worth_recording(entry: state_codec.AppliedName) -> bool:
+    return entry.renamed or entry.comment is not None or entry.applied_type is not None
+
+
+def demangle_symbols(
+    bv: Any,
+    options: Optional[Options] = None,
+    progress: Optional[ProgressCallback] = None,
+    is_cancelled: Optional[CancelCallback] = None,
+) -> ApplySummary:
+    """Rename every symbol with a legacy mangled name that the plugin may rename.
+
+    That is every auto-defined symbol whose name was never demangled or was
+    demangled by this plugin's automatic demangler, and every symbol a
+    previous run renamed (if unchanged since), so the whole binary follows
+    the current settings and the binary's own votes.  User-defined names are
+    left alone.  Symbols that already have the right name (for example from
+    automatic demangling) still get the signature comment and the type the
+    settings ask for.  All changes form one undo step and are recorded for
+    :func:`revert`.
+    """
+    options = options_for_view(bv, options)
+    classified, plan, existing, recorded = _plan(bv, options, progress, is_cancelled)
+    summary = ApplySummary(
+        examined=len(classified), preferences=dict(plan.preferences), schemes_enabled=bool(options.schemes)
+    )
+    targets: List[_Target] = []
+    for sym, kind, suffix in classified:
+        result = plan.results.get(sym.raw_name)
+        if result is None:
+            continue
+        if kind == USER:
+            summary.skipped_user += 1
+        elif kind == OTHER:
+            summary.skipped_other += 1
+        else:
+            rename = not _unchanged(sym, result, suffix, kind, options.automatic_parameters)
+            if not rename:
+                summary.unchanged += 1
+            targets.append(_Target(sym, result, suffix, kind, recorded.get((sym.address, sym.raw_name)), rename))
+    if not any(target.rename for target in targets) and not (targets and _annotations_enabled(options)):
+        return summary
+    applied: List[state_codec.AppliedName] = []
+    done: List[_Target] = []
+    seen = set()
+    total = len(targets)
+    with _Transaction(bv):
+        with _Bulk(bv):
+            for index, target in enumerate(targets):
+                if index % APPLY_CHECK_INTERVAL == 0:
+                    if is_cancelled is not None and is_cancelled():
+                        raise Cancelled("cancelled")
+                    if progress is not None:
+                        progress(f"Legacy Demangler: updating symbols ({index:,}/{total:,})")
+                sym, result, suffix = target.sym, target.result, target.suffix
+                key = (sym.address, int(sym.type), sym.raw_name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if target.rename:
+                    bv.define_user_symbol(_make_symbol(sym, result, suffix))
+                    summary.renamed += 1
+                    if target.kind == AUTOMATIC:
+                        summary.replaced_automatic += 1
+                    summary.by_scheme[result.scheme] = summary.by_scheme.get(result.scheme, 0) + 1
+                comment, wrote = _comment(bv, sym.address, result, target.entry, options)
+                if wrote:
+                    summary.comments += 1
+                applied.append(_record_entry(target, comment))
+                done.append(target)
+        if progress is not None:
+            progress(f"Legacy Demangler: updating symbols ({total:,}/{total:,})")
+        if options.apply_types:
+            applied = _apply_types(bv, done, applied, summary, is_cancelled, options.guess_prototypes)
+        applied = [entry for entry in applied if _worth_recording(entry)]
+        if applied:
+            _save_state(bv, state_codec.merge(existing, applied), plan.preferences)
+    return summary
+
+
+def _apply_types(
+    bv: Any,
+    targets: Sequence[_Target],
+    applied: List[state_codec.AppliedName],
+    summary: Any,
+    is_cancelled: Optional[CancelCallback],
+    guess_prototypes: bool,
+) -> List[state_codec.AppliedName]:
+    """``applied`` with the types applied to ``targets`` (same order) recorded."""
+    out = []
+    for index, (target, entry) in enumerate(zip(targets, applied)):
+        if index % APPLY_CHECK_INTERVAL == 0 and is_cancelled is not None and is_cancelled():
+            raise Cancelled("cancelled")
+        applied_type = _apply_type(bv, target.sym, target.result, target.entry, guess_prototypes)
+        if applied_type is not None:
+            summary.types += 1
+            entry = replace(entry, applied_type=applied_type)
+        out.append(entry)
+    return out
+
+
+def _comment(
+    bv: Any, address: int, result: Demangled, previous: Optional[state_codec.AppliedName], options: Options
+) -> Tuple[Optional[str], bool]:
+    """``(comment the plugin owns at address, changed now)``.
+
+    The signature comment is written when enabled and the address has no
+    comment, or still has the one an earlier run wrote (which is updated).
+    """
+    current = _safe(lambda: bv.get_comment_at(address), "") or ""
+    ours = previous is not None and previous.comment is not None and previous.comment == current
+    if _wants_comment(result, current, ours, options):
+        if current != result.full:
+            bv.set_comment_at(address, result.full)
+            return result.full, True
+        return result.full, False
+    return (current if ours else None), False
+
+
+def _wants_comment(result: Demangled, current: str, ours: bool, options: Options) -> bool:
+    return options.add_comments and result.full != result.name and (not current or ours)
+
+
+def _would_comment(bv: Any, address: int, result: Demangled, previous: Optional[state_codec.AppliedName], options: Options) -> bool:
+    """True if :func:`_comment` would change the comment at ``address``."""
+    current = _safe(lambda: bv.get_comment_at(address), "") or ""
+    ours = previous is not None and previous.comment is not None and previous.comment == current
+    return _wants_comment(result, current, ours, options) and current != result.full
+
+
+# ------------------------------------------------------------ binary context
+
+
+@dataclass(frozen=True)
+class _ContextEntry:
+    key: Tuple[Any, ...]
+    survey: Survey
+
+
+_contexts: "collections.OrderedDict[Any, _ContextEntry]" = collections.OrderedDict()
+_contexts_guard = threading.Lock()
+
+
+def binary_context(
+    bv: Any,
+    options: Optional[Options] = None,
+    progress: Optional[ProgressCallback] = None,
+    is_cancelled: Optional[CancelCallback] = None,
+) -> Survey:
+    """What all of the binary's names decide (votes and proven classes), as Demangle All Symbols sees it.
+
+    The result is kept per open file until its symbols or the options change.
+    """
+    options = options_for_view(bv, options)
+    names = [raw for raw in (_raw_name(sym) for sym in _symbols(bv)) if raw is not None]
+    session = _safe(lambda: bv.file.session_id)
+    key = (options, len(names), hash(tuple(names)))
+    if session is not None:
+        with _contexts_guard:
+            cached = _contexts.get(session)
+            if cached is not None and cached.key == key:
+                _contexts.move_to_end(session)
+                return cached.survey
+    found = survey(names, options, _progress_adapter(progress), is_cancelled)
+    if session is not None:
+        with _contexts_guard:
+            _contexts[session] = _ContextEntry(key, found)
+            _contexts.move_to_end(session)
+            while len(_contexts) > MAX_SESSIONS:
+                _contexts.popitem(last=False)
+    return found
+
+
+def _decided(
+    bv: Any,
+    options: Options,
+    progress: Optional[ProgressCallback],
+    is_cancelled: Optional[CancelCallback],
+    need_classes: bool,
+):
+    """``(recorded preferences, families decided for the binary, proven classes)``.
+
+    The preferences recorded by the last Demangle All Symbols run win (they
+    are what was applied); otherwise the votes of all of the binary's names.
+    The names are only read when nothing is recorded or ``need_classes``.
+    """
+    _, recorded = load_state(bv)
+    if recorded and not need_classes:
+        return recorded, recorded, frozenset()
+    context = binary_context(bv, options, progress, is_cancelled)
+    return recorded, (recorded or dict(context.voted)), context.classes
+
+
+@dataclass
+class HereResult:
+    """What Demangle Symbol Here did: renamed and annotated symbols, and the reasons others were skipped."""
+
+    renamed: List[Tuple[Any, Demangled]] = field(default_factory=list)
+    skipped: List[Tuple[str, str]] = field(default_factory=list)
+    types: int = 0
+    comments: int = 0
+    annotated: List[Tuple[Any, Demangled]] = field(default_factory=list)
+
+
+def _symbols_near(bv: Any, address: int) -> List[Any]:
+    """Symbols defined at ``address``, then those its instruction or data references."""
+    found = [sym for sym in _symbols(bv, address, 1) if _safe(lambda: sym.address) == address]
+    targets: List[int] = []
+    for refs in (
+        _safe(lambda: list(bv.get_code_refs_from(address)), []),
+        _safe(lambda: list(bv.get_data_refs_from(address)), []),
+    ):
+        for target in refs or []:
+            if isinstance(target, int) and target != address and target not in targets:
+                targets.append(target)
+    for target in targets[:16]:
+        found.extend(sym for sym in _symbols(bv, target, 1) if _safe(lambda: sym.address) == target)
+    return found
+
+
+_SKIP_REASONS = {
+    USER: "it was named by the user",
+    OTHER: "its name comes from another source (debug information or another demangler)",
+}
+_ALREADY = "it is already demangled this way"
+
+
+def demangle_symbol_at(
+    bv: Any,
+    address: int,
+    options: Optional[Options] = None,
+    progress: Optional[ProgressCallback] = None,
+    is_cancelled: Optional[CancelCallback] = None,
+) -> HereResult:
+    """Rename the mangled symbol at ``address`` or referenced from it.
+
+    Ties between schemes are resolved like :func:`demangle_symbols` would:
+    with the preferences recorded by its last run on this view, or else with
+    the votes of all of the binary's names (see :func:`binary_context`).  A
+    symbol that already has the right name still gets the comment and type
+    the settings ask for.
+    """
+    options = options_for_view(bv, options)
+    entries, _ = load_state(bv)
+    recorded = _recorded(entries)
+    # Proven classes only matter for guessed Delphi prototypes.
+    need_classes = options.apply_types and options.guess_prototypes
+    recorded_preferences, decided, classes = _decided(bv, options, progress, is_cancelled, need_classes)
+    preferences = options.effective_preferences(decided)
+    outcome = HereResult()
+    work: List[_Target] = []
+    seen = set()
+    for sym in _symbols_near(bv, address):
+        raw = _raw_name(sym)
+        if raw is None or (sym.address, raw) in seen:
+            continue
+        seen.add((sym.address, raw))
+        result = choose(candidates_for(raw, options), preferences)
+        if result is None:
+            continue
+        result = with_known_classes(result, classes)
+        kind, suffix = _classify(sym, recorded, options)
+        if kind in (USER, OTHER):
+            outcome.skipped.append((raw, _SKIP_REASONS[kind]))
+        elif kind is not None:
+            rename = not _unchanged(sym, result, suffix, kind, options.automatic_parameters)
+            if rename or _annotations_enabled(options):
+                work.append(_Target(sym, result, suffix, kind, recorded.get((sym.address, raw)), rename))
+            else:
+                outcome.skipped.append((raw, _ALREADY))
+    if not work:
+        return outcome
+    applied = []
+    with _Transaction(bv):
+        for target in work:
+            sym, result, suffix = target.sym, target.result, target.suffix
+            if target.rename:
+                bv.define_user_symbol(_make_symbol(sym, result, suffix))
+            comment, wrote = _comment(bv, sym.address, result, target.entry, options)
+            if wrote:
+                outcome.comments += 1
+            entry = _record_entry(target, comment)
+            new_type = _apply_type(bv, sym, result, target.entry, options.guess_prototypes) if options.apply_types else None
+            if new_type is not None:
+                entry = replace(entry, applied_type=new_type)
+                outcome.types += 1
+            if target.rename:
+                outcome.renamed.append((sym, result))
+            elif wrote or new_type is not None:
+                outcome.annotated.append((sym, result))
+            else:
+                outcome.skipped.append((sym.raw_name, _ALREADY))
+            if _worth_recording(entry) and (target.rename or wrote or new_type is not None or target.entry is not None):
+                applied.append(entry)
+        if applied:
+            stored = recorded_preferences or options.effective_preferences(decided)
+            _save_state(bv, state_codec.merge(entries, applied), stored)
+    return outcome
+
+
+def has_mangled_symbol_at(bv: Any, address: int, options: Optional[Options] = None) -> bool:
+    """True if a symbol at ``address`` (or referenced from it) has a legacy mangled name."""
+    options = options_for_view(bv, options) if options is not None else _quick_options_for_view(bv)
+    for sym in _symbols_near(bv, address):
+        raw = _raw_name(sym)
+        if raw is not None and candidates_for(raw, options):
+            return True
+    return False
+
+
+def mangled_name_at(bv: Any, address: int, options: Optional[Options] = None) -> Optional[str]:
+    """The raw name of the first symbol at (or referenced from) ``address`` with a legacy mangled name."""
+    options = options_for_view(bv, options)
+    for sym in _symbols_near(bv, address):
+        raw = _raw_name(sym)
+        if raw is not None and candidates_for(raw, options):
+            return raw
+    return None
+
+
+def _find_renamed(bv: Any, entry: state_codec.AppliedName) -> Optional[Any]:
+    for sym in _symbols(bv, entry.address, 1):
+        if (
+            _safe(lambda: sym.address) == entry.address
+            and not _safe(lambda: bool(sym.auto), True)
+            and _safe(lambda: sym.raw_name) == entry.raw_name
+            and _safe(lambda: sym.short_name) == entry.short_name
+        ):
+            return sym
+    return None
+
+
+def _revert_type(bv: Any, entry: state_codec.AppliedName, summary: RevertSummary) -> None:
+    if entry.applied_type is None:
+        return
+    kind, text = entry.applied_type
+    if kind == "data":
+        var = _safe(lambda: bv.get_data_var_at(entry.address))
+        if var is not None and not _safe(lambda: bool(var.auto_discovered), True) and _type_text(var.type) == text:
+            bv.undefine_user_data_var(entry.address)
+            summary.types_removed += 1
+        return
+    func = _safe(lambda: bv.get_function_at(entry.address))
+    if func is not None and _type_text(func.type) == text:
+        summary.types_kept += 1  # Binary Ninja cannot remove a user prototype
+
+
+def revert(bv: Any) -> RevertSummary:
+    """Undo the renames, comments and types recorded in the view (anything changed since is kept)."""
+    entries, _ = load_state(bv)
+    summary = RevertSummary()
+    if not entries:
+        return summary
+    with _Transaction(bv):
+        for entry in entries:
+            if entry.renamed:
+                sym = _find_renamed(bv, entry)
+                if sym is None:
+                    summary.changed_since += 1
+                    continue
+                bv.undefine_user_symbol(sym)
+                summary.restored += 1
+            if entry.comment is not None and _safe(lambda: bv.get_comment_at(entry.address)) == entry.comment:
+                bv.set_comment_at(entry.address, "")
+                summary.comments += 1
+            _revert_type(bv, entry, summary)
+        _safe(lambda: bv.remove_metadata(STATE_KEY))
+    return summary
+
+
+def collect_report(
+    bv: Any,
+    options: Optional[Options] = None,
+    progress: Optional[ProgressCallback] = None,
+    is_cancelled: Optional[CancelCallback] = None,
+) -> Tuple[str, str, int]:
+    """``(markdown, plain text, count)``: every mangled symbol and what Demangle All Symbols would do.
+
+    Besides the name, each row shows the type the command would apply and
+    whether it would add the signature comment, so the preview is a dry run
+    of the whole command.
+    """
+    options = options_for_view(bv, options)
+    classified, plan, _, recorded = _plan(bv, options, progress, is_cancelled)
+    rows = []
+    seen = set()
+    for sym, kind, suffix in classified:
+        raw = sym.raw_name
+        result = plan.results.get(raw)
+        if result is None:
+            continue
+        address = _safe(lambda: int(sym.address))
+        if (address, raw) in seen:
+            continue
+        seen.add((address, raw))
+        current = _safe(lambda: sym.short_name, "") or ""
+        type_text = ""
+        comment = False
+        if kind in (RAW, AUTOMATIC, PLUGIN) and address is not None:
+            previous = recorded.get((address, raw))
+            if options.apply_types:
+                planned = _safe(lambda: _planned_type(bv, sym, result, previous, options.guess_prototypes))
+                if planned is not None:
+                    type_text = _type_text(planned[1])
+            comment = _would_comment(bv, address, result, previous, options)
+        rows.append(ReportRow(address, result, current, _status(kind, sym, result, suffix, options), type_text, comment))
+    rows.sort(key=lambda row: (-1 if row.address is None else row.address, row.result.mangled))
+    title = "Legacy Demangler: Mangled Symbols"
+    return render_markdown(title, rows), render_text(title, rows), len(rows)
+
+
+def describe_name(
+    name: str,
+    options: Optional[Options] = None,
+    bv: Any = None,
+    progress: Optional[ProgressCallback] = None,
+    is_cancelled: Optional[CancelCallback] = None,
+) -> Tuple[str, str, List[Demangled]]:
+    """``(markdown, plain text, results)`` for one name typed by the user.
+
+    With a view, the choice is the one :func:`demangle_symbols` would make:
+    with the preferences recorded for that binary by its last run, or else
+    with the votes of all of the binary's names.
+    """
+    options = options_for_view(bv, options) if bv is not None else (options or read_options())
+    text = name.strip()
+    found = candidates_for(text, options)
+    decided: Dict[str, str] = {}
+    if bv is not None:
+        _, decided, _ = _decided(bv, options, progress, is_cancelled, False)
+    chosen = choose(found, options.effective_preferences(decided))
+    basis = "by default"
+    if chosen is not None:
+        found = [chosen] + [result for result in found if result is not chosen]
+        family = family_of(chosen.scheme)
+        if family == "borland" and options.borland_style != AUTO:
+            basis = "by the Borland Name Style setting"
+        elif family in decided:
+            basis = "for this binary"
+    return render_candidates(text, found, basis=basis), render_candidates(text, found, markdown=False, basis=basis), found
+
+
+# ------------------------------------------------------------ automatic mode
+
+
+class _Session:
+    """Votes of the names seen so far in one open file."""
+
+    __slots__ = ("names", "options", "options_time", "recorded", "tally")
+
+    def __init__(self) -> None:
+        self.tally = VoteTally()
+        self.names: Set[str] = set()
+        self.recorded: Optional[Dict[str, str]] = None
+        self.options: Optional[Options] = None
+        self.options_time = 0.0
+
+
+def demangler_class(options: Optional[Options] = None) -> type:
+    """A ``binaryninja.Demangler`` subclass serving the legacy schemes.
+
+    Without ``options`` the settings are read while demangling (for the
+    view being loaded, refreshed every :data:`OPTIONS_TTL` seconds), so
+    changes apply to binaries opened afterwards.  Ambiguous names are
+    resolved with the preferences recorded for the file, or else with the
+    votes of the names seen so far in the same file (C++Builder runtime
+    names such as ``___CPPdebugHook`` included: the demangler claims them
+    only to note them and then declines them).  Delphi routines qualified
+    by a class that an earlier name of the file proved to be one get a
+    hidden ``Self``.
+    """
+    fixed = options
+    lock = threading.Lock()
+    sessions: "collections.OrderedDict[Any, _Session]" = collections.OrderedDict()
+    global_options: List[Any] = [None, 0.0]
+
+    @functools.lru_cache(maxsize=AUTOMATIC_CACHE_SIZE)
+    def lookup(name: str, schemes: Tuple[str, ...], strip: bool, extensions: bool) -> Tuple[Demangled, ...]:
+        found = candidates(name, schemes, strip_underscore=strip, extensions=extensions)
+        return tuple(result for result in found if plausible_for_automatic(result))
+
+    def base_options(view: Any, session: Optional[_Session]) -> Options:
+        if fixed is not None:
+            return fixed
+        now = time.monotonic()
+        if session is not None:
+            if session.options is None or now - session.options_time > OPTIONS_TTL:
+                session.options = read_options(view)
+                session.options_time = now
+            return session.options
+        if global_options[0] is None or now - global_options[1] > OPTIONS_TTL:
+            global_options[0] = read_options()
+            global_options[1] = now
+        return global_options[0]
+
+    def session_for(view: Any) -> Optional[_Session]:
+        key = _safe(lambda: view.file.session_id) if view is not None else None
+        if key is None:
+            return None
+        with lock:
+            session = sessions.get(key)
+            if session is None:
+                session = sessions[key] = _Session()
+                while len(sessions) > MAX_SESSIONS:
+                    sessions.popitem(last=False)
+            else:
+                sessions.move_to_end(key)
+        if session.recorded is None:
+            entries_preferences = load_state(view)[1] if view is not None else {}
+            session.recorded = dict(entries_preferences)
+        return session
+
+    def found_for(name: Any, options_: Options) -> Tuple[Demangled, ...]:
+        if not isinstance(name, str) or not name or len(name) > MAX_SYMBOL_LENGTH:
+            return ()
+        if not options_.automatic or not options_.schemes:
+            return ()
+        return lookup(name, options_.schemes, options_.strip_underscore, options_.mw_extensions)
+
+    def notes_runtime(options_: Options) -> bool:
+        """True if C++Builder runtime names matter (Borland names are demangled automatically)."""
+        return options_.automatic and (BORLAND in options_.schemes or DELPHI in options_.schemes)
+
+    def resolve_name(name: Any, config: Any) -> Optional[Tuple[Demangled, Options, Any]]:
+        view = _safe(lambda: config.view)
+        platform = _safe(lambda: config.platform)
+        if platform is None:
+            platform = _safe(lambda: view.platform)
+        session = session_for(view)
+        options_ = base_options(view, session).for_platform(_platform_name(platform))
+        if name in CPP_RUNTIME_NAMES:
+            # Not mangled, but the strongest sign of C++Builder code: the
+            # file's Borland names are written as C++ signatures from now on.
+            if session is not None and notes_runtime(options_):
+                with lock:
+                    session.tally.add_name(name)
+            return None
+        found = found_for(name, options_)
+        if not found:
+            return None
+        if session is None:
+            result = choose(found, options_.static_preferences())
+        else:
+            with lock:
+                if name not in session.names and len(session.names) < MAX_SESSION_NAMES:
+                    session.names.add(name)
+                    session.tally.add(found)
+                voted = session.recorded or session.tally.preferences()
+                result = choose(found, options_.effective_preferences(voted))
+                if result is not None:
+                    result = with_known_classes(result, session.tally.classes)
+        if result is None:
+            return None
+        return result, options_, platform
+
+    class LegacyDemangler(bn.Demangler):  # type: ignore[misc]
+        """Legacy C++ demangling (Borland, Delphi, Watcom, CodeWarrior, GNU v2)."""
+
+        name = DEMANGLER_NAME
+
+        def is_mangled_string(self, name: str) -> bool:
+            # No platform is known here; demangle() decides about the underscore.
+            try:
+                options_ = base_options(None, None)
+                if name in CPP_RUNTIME_NAMES:
+                    # demangle() notes the name for the file and declines it.
+                    # Claiming without demangling is part of the documented
+                    # Demangler contract: True "does not require the demangler
+                    # to succeed", and when demangle() returns None "the next
+                    # most recently used demangler(s) will be tried instead".
+                    return notes_runtime(options_)
+                modes = {STRIP: (True,), KEEP: (False,)}.get(options_.leading_underscore, (False, True))
+                return any(found_for(name, replace(options_, strip_underscore=strip)) for strip in modes)
+            except Exception:
+                return False
+
+        def demangle(self, name: str, config: Any = None) -> Optional[Tuple[Any, Any]]:
+            try:
+                resolved = resolve_name(name, config)
+                if resolved is None:
+                    return None
+                result, options_, platform = resolved
+                components = automatic_name(result, options_.automatic_parameters)
+                type_ = to_bn_type(result, platform, options_.guess_prototypes) if options_.apply_types else None
+                return type_, bn.QualifiedName(components, result.separator)
+            except Exception:
+                return None
+
+    LegacyDemangler.lookup = staticmethod(lookup)  # type: ignore[attr-defined]
+    return LegacyDemangler

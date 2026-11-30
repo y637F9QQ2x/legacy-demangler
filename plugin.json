@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Legacy Demangler",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Demangles Borland, Delphi, Watcom, CodeWarrior and GNU v2 C++ symbol names",
+  "longdescription": "Demangles C++ symbol names from compilers Binary Ninja does not handle itself: Borland C++ / C++Builder, Delphi, Watcom C/C++, Metrowerks CodeWarrior and GNU g++ 2.x (\"GNU v2\"). Each scheme is an independent, bounds-checked pure-Python parser; Itanium (`_Z...`) and Microsoft (`?...`) names are left to Binary Ninja.\n\n## Automatic demangling\n\nWhile a binary loads, names are demangled through Binary Ninja's demangler interface and shown as the qualified name plus parameter list (`Classes::TList::Add(void *)`). Each name is decided on its own, with the votes of the names seen so far in the file, so an ambiguous name early in the file may get the fallback interpretation. Plain C identifiers such as `xyz__1a` are left alone.\n\n## Commands (Plugins > Legacy Demangler)\n\n- **Demangle All Symbols** reads all of the binary's names first and resolves ambiguous names per binary (`get__Fv` is CodeWarrior `get()` or GNU v2 `get(void)`; Borland names are written as C++ signatures or Delphi paths). It renames the symbols that need it, adds the signature comment and the types the settings ask for (also to symbols automatic demangling already named) and is one undo step.\n- **Demangle Symbol Here** does the same for the symbol at, or referenced from, the selected address.\n- **Look Up Mangled Name...** and **Look Up Mangled Name Here** show every interpretation of a name and the one the commands would choose.\n- **List Mangled Symbols (Preview)** is a dry run: the new name, status, type and comment of every mangled symbol.\n- **Revert Demangled Names** restores the names, comments and variable types the commands changed, also after reopening the database.\n\n## Settings (group Legacy Demangler)\n\nSchemes can be turned on and off one by one. Borland Name Style (`auto`, `borland`, `delphi`), the fallback for names valid in both CodeWarrior and GNU v2, the leading underscore of COFF/PE x86 and Mach-O targets (`auto`, `strip`, `keep`), Metrowerks extension types, automatic demangling and its parameter lists, signature comments and types are all settings, also per file (Open with Options) or project.\n\nApply Types (on) gives functions a prototype only when the mangled name encodes the whole calling interface, return type included (Watcom names, GNU v2 and CodeWarrior template functions), and data symbols a variable type when the name encodes one. Guess Prototypes Without Return Types (off) also builds prototypes from the parameter list of other functions; it is wrong for functions that return a string, interface, Variant, large record or class by value, which take a hidden result argument.\n\nSee the README for details.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}
