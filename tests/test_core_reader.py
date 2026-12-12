@@ -16,13 +16,13 @@ from legacy_demangler.core.reader import (
 
 def test_check_symbol_accepts_printable_ascii():
     assert check_symbol("foo__Fi") == "foo__Fi"
-    assert check_symbol(b"W?a$ni") == "W?a$ni"
+    assert check_symbol(b"@Foo@bar$qv") == "@Foo@bar$qv"
     assert check_symbol(bytearray(b"@x")) == "@x"
     assert check_symbol(memoryview(b"@y")) == "@y"
     assert check_symbol("a" * MAX_SYMBOL_LENGTH) == "a" * MAX_SYMBOL_LENGTH
 
 
-@pytest.mark.parametrize("value", ["", " ", "a b", "a\tb", "a\nb", "a\x00b", "a\x7fb", "é", "﻿x"])
+@pytest.mark.parametrize("value", ["", " ", "a b", "a\tb", "a\nb", "a\x00b", "a\x7fb", "é", "\ufeffx"])
 def test_check_symbol_rejects_unsupported_text(value):
     with pytest.raises(ParseError):
         check_symbol(value)
@@ -127,3 +127,15 @@ def test_parse_error_carries_position():
     assert str(ParseError("plain")) == "plain"
     assert isinstance(LimitExceeded("x"), ParseError)
     assert isinstance(ParseError("x"), ValueError)
+
+
+def test_output_checks_charge_work():
+    # Building long texts over and over costs work: one step per 256 characters checked.
+    budget = Budget()
+    budget.check("a" * 512)
+    assert budget.steps == 2
+    budget.check("a" * 255)
+    assert budget.steps == 2
+    budget = Budget(max_steps=3)
+    with pytest.raises(LimitExceeded):
+        budget.check("a" * 1024)

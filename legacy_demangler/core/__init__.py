@@ -22,31 +22,27 @@ from .detector import (
     preferred_schemes,
 )
 from .errors import Cancelled, DemangleError, LimitExceeded, ParseError, StateError
-from .gnu_v2 import demangle_gnu_v2, parse_gnu_v2
 from .model import (
     BORLAND,
     CODEWARRIOR,
     DELPHI,
-    GNU_V2,
+    RETIRED_SCHEMES,
     SCHEME_TITLES,
     SCHEMES,
-    WATCOM,
     Demangled,
     Signature,
     split_qualified,
 )
 from .options import Options
 from .plan import Plan, candidates_for, demangle_one, resolve
-from .watcom import demangle_watcom, parse_watcom
 
 __all__ = [
     "BORLAND",
     "CODEWARRIOR",
     "DELPHI",
-    "GNU_V2",
+    "RETIRED_SCHEMES",
     "SCHEMES",
     "SCHEME_TITLES",
-    "WATCOM",
     "Cancelled",
     "DemangleError",
     "Demangled",
@@ -65,15 +61,11 @@ __all__ = [
     "demangle_borland",
     "demangle_codewarrior",
     "demangle_delphi",
-    "demangle_gnu_v2",
     "demangle_one",
-    "demangle_watcom",
     "detect_scheme",
     "parse_borland",
     "parse_codewarrior",
     "parse_delphi",
-    "parse_gnu_v2",
-    "parse_watcom",
     "plausible_for_automatic",
     "preferred_schemes",
     "resolve",

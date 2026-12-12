@@ -1,3 +1,15 @@
+# Legacy Demangler is a Binary Ninja plugin, not an installable Python distribution.
+# This file only configures the development tools.
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib -q"
+
+[tool.coverage.run]
+source = ["legacy_demangler"]
+branch = true
+
+[tool.coverage.report]
+include = ["legacy_demangler/core/*"]
+fail_under = 90
+show_missing = true

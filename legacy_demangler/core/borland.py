@@ -38,7 +38,8 @@ Return types are not encoded.  Output is conventional C++:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Union
+from types import MappingProxyType
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 from .declarator import (
     FUNDAMENTALS,
@@ -83,7 +84,7 @@ __all__ = [
     "render_borland",
 ]
 
-_BASIC = {
+_BASIC = MappingProxyType({
     "v": "void",
     "c": "char",
     "s": "short",
@@ -96,21 +97,21 @@ _BASIC = {
     "o": "bool",
     "b": "wchar_t",
     "e": "...",
-}
-_UNSIGNED = {"c": "unsigned char", "s": "unsigned short", "i": "unsigned int", "l": "unsigned long", "j": "unsigned __int64"}
-_POINTERS = {"p": "*", "r": "&", "n": "far *", "m": "far &"}
-_U_POINTERS = {"p": "huge *", "r": "_seg *", "m": "huge &"}
-_CALLING_CONVENTIONS = {"r": "__fastcall", "s": "__stdcall", "f": "__fortran", "m": "__msfastcall", "i": "__interrupt"}
+})
+_UNSIGNED = MappingProxyType({"c": "unsigned char", "s": "unsigned short", "i": "unsigned int", "l": "unsigned long", "j": "unsigned __int64"})
+_POINTERS = MappingProxyType({"p": "*", "r": "&", "n": "far *", "m": "far &"})
+_U_POINTERS = MappingProxyType({"p": "huge *", "r": "_seg *", "m": "huge &"})
+_CALLING_CONVENTIONS = MappingProxyType({"r": "__fastcall", "s": "__stdcall", "f": "__fortran", "m": "__msfastcall", "i": "__interrupt"})
 #: Calling-convention keyword -> :data:`~.model.CONVENTIONS` entry.
-CONVENTION_IDS = {
+CONVENTION_IDS = MappingProxyType({
     None: CC_CDECL,
     "__fastcall": CC_FASTCALL,
     "__stdcall": CC_STDCALL,
     "__fortran": CC_FORTRAN,
     "__msfastcall": CC_MSFASTCALL,
     "__interrupt": CC_INTERRUPT,
-}
-_OPERATORS = {
+})
+_OPERATORS = MappingProxyType({
     "subs": "[]",
     "call": "()",
     "arow": "->",
@@ -155,7 +156,7 @@ _OPERATORS = {
     "ror": "|=",
     "rxor": "^=",
     "coma": ",",
-}
+})
 #: Operators that are implicitly static members (no ``this``).
 STATIC_OPERATORS = frozenset({"operator new", "operator new[]", "operator delete", "operator delete[]"})
 _REF_DIGITS = "123456789abcdefghijklmnopqrstuvwxyz"
@@ -293,10 +294,80 @@ def _symbol_name(symbol: BorlandSymbol) -> str:
 
 
 class _Parser:
-    __slots__ = ("budget",)
+    __slots__ = ("budget", "lengths")
 
     def __init__(self, budget: Budget) -> None:
         self.budget = budget
+        #: ``id(type) -> (type, lower bound of its rendered length)`` (see :meth:`_min_length`).
+        self.lengths: Dict[int, Tuple[Type, int]] = {}
+
+    # -- output bounds -----------------------------------------------------------------
+    #
+    # ``t<n>`` repeats a parameter by reference, so a short name can describe a
+    # type whose rendering is exponentially long.  The parser keeps a lower
+    # bound of the rendered length of everything it builds and stops as soon
+    # as that bound passes the output cap, before anything is rendered.  Every
+    # bound below is at most the length the C++ rendering has, so a name
+    # rejected here would also be rejected by the output check of
+    # :func:`render_borland`.
+
+    def _too_long(self, length: int) -> None:
+        if length > self.budget.max_output:
+            raise LimitExceeded("demangled name is too long")
+
+    def _min_length(self, type_: Type) -> int:
+        """A lower bound of ``len(render(type_))``, memoized per type object (O(type nodes))."""
+        entry = self.lengths.get(id(type_))
+        if entry is not None and entry[0] is type_:
+            return entry[1]
+        if isinstance(type_, Named):
+            length = len(type_.name) + (len(type_.cv) + 1 if type_.cv else 0)
+        elif isinstance(type_, Pointer):
+            length = len(type_.token) + len(type_.cv) + self._min_length(type_.target)
+        elif isinstance(type_, MemberPointer):
+            length = len(type_.owner) + 3 + len(type_.cv) + self._min_length(type_.target)
+        elif isinstance(type_, Array):
+            length = 2 + len(type_.size) + self._min_length(type_.target)
+        else:
+            parameters = type_.parameters
+            if len(parameters) == 1 and parameters[0] == Named("void"):
+                length = 2
+            else:
+                length = 2 + sum(self._min_length(parameter) for parameter in parameters)
+                length += 2 * max(len(parameters) - 1, 0)
+            if type_.result is not None:
+                length += self._min_length(type_.result)
+            length += len(type_.convention or "")
+        self.lengths[id(type_)] = (type_, length)
+        return length
+
+    def _argument_min_length(self, argument: TemplateArgument) -> int:
+        """A lower bound of the rendered length of a template argument."""
+        if not isinstance(argument, TemplateValue):
+            return self._min_length(argument)
+        if argument.entity is not None:
+            return self._components_min_length(argument.entity.components)
+        text = str(argument.value)
+        type_ = argument.type
+        if isinstance(type_, Named) and (type_.name in _CHAR_TYPES or type_.name == "wchar_t"):
+            # Character values are written as literals ('A', '\x12c'), at least three characters.
+            return min(len(text), 3)
+        return len(text)
+
+    def _components_min_length(self, components: Sequence[BorlandName]) -> int:
+        """A lower bound of the length of the ``::``-joined C++ spelling of ``components``."""
+        length = 2 * max(len(components) - 1, 0)
+        for component in components:
+            length += len(component.text)
+            if component.kind == TEMPLATE:
+                arguments = component.arguments
+                length += 2 + sum(self._argument_min_length(argument) for argument in arguments)
+                length += 2 * max(len(arguments) - 1, 0)
+            elif component.kind == DESTRUCTOR:
+                length += 1
+            elif component.kind == LINKPROC:
+                length += len("__linkproc__ ")
+        return length
 
     # -- names -----------------------------------------------------------------------
 
@@ -308,6 +379,8 @@ class _Parser:
                 r.pos += 1
             else:
                 break
+        # Charge the scan: embedded names re-parse prefixes of the input.
+        self.budget.tick(r.pos - start)
         text = r.text[start : r.pos]
         if not _is_identifier(text):
             raise _fail("invalid identifier")
@@ -332,6 +405,8 @@ class _Parser:
             self.budget.tick()
             char = text[index]
             if char == "%" or (char == "$" and index + 1 < r.end and text[index + 1] in "ti"):
+                # Every attempt re-parses the prefix: charge it, so a long scan hits the step cap.
+                self.budget.tick(index - start)
                 try:
                     symbol = _Parser(self.budget).symbol(text[start:index])
                 except LimitExceeded:
@@ -350,6 +425,7 @@ class _Parser:
             r.expect("%")
             name = self.identifier(r)
             arguments: List[TemplateArgument] = []
+            total = 0
             while r.accept("$"):
                 self.budget.tick()
                 kind = r.next()
@@ -363,6 +439,8 @@ class _Parser:
                     raise _fail("unknown template argument kind")
                 if len(arguments) > _MAX_PARAMETERS:
                     raise LimitExceeded("too many template arguments")
+                total += self._argument_min_length(arguments[-1]) + 2
+                self._too_long(total)
             if not arguments:
                 raise _fail("template without arguments")
             r.expect("%")
@@ -425,10 +503,10 @@ class _Parser:
                         raise _fail("special name in the middle of a qualified name")
                     r.pos += 1
                     continue
-                if stop_at_signature and char == "$":
-                    return out
-                if not r.eof():
+                if not (stop_at_signature and char == "$") and not r.eof():
                     raise _fail("unexpected character in name")
+                # Template arguments are only written out later: bound the name first.
+                self._too_long(self._components_min_length(out))
                 return out
         finally:
             self.budget.leave()
@@ -441,7 +519,8 @@ class _Parser:
         components = self.components(ByteReader(text), stop_at_signature=False)
         if any(part.kind not in (NAME, TEMPLATE) for part in components):
             raise _fail("invalid class name")
-        return Named("::".join(_component_base(part) for part in components), parts=tuple(components))
+        name = self.budget.check("::".join(_component_base(part) for part in components))
+        return Named(name, parts=tuple(components))
 
     # -- types -------------------------------------------------------------------------
 
@@ -497,7 +576,9 @@ class _Parser:
                 r.expect("$")
                 if cv:
                     raise _fail("qualified function type")
-                return Function(tuple(parameters), self.type(r), convention)
+                function = Function(tuple(parameters), self.type(r), convention)
+                self._too_long(self._min_length(function))
+                return function
             if char == "M":
                 r.skip(1)
                 owner = self.class_name(r)
@@ -511,6 +592,8 @@ class _Parser:
 
     def parameters(self, r: ByteReader, terminator: Optional[str]) -> List[Type]:
         out: List[Type] = []
+        # Lower bound of the rendered list "(a, b, ...)": every parameter and its separator.
+        total = 0
         while not r.eof() and r.peek() != terminator:
             self.budget.tick()
             if r.peek() == "t":
@@ -523,6 +606,8 @@ class _Parser:
                 out.append(self.type(r))
             if len(out) > _MAX_PARAMETERS:
                 raise LimitExceeded("too many parameters")
+            total += self._min_length(out[-1]) + 2
+            self._too_long(total)
         return out
 
     # -- symbol -----------------------------------------------------------------------
@@ -657,6 +742,13 @@ def borland_evidence(symbol: BorlandSymbol) -> str:
 
 def render_borland(text: str, symbol: BorlandSymbol) -> Demangled:
     """Render a parsed Borland name in C++ syntax."""
+    try:
+        return _render_borland(text, symbol)
+    except (RecursionError, MemoryError):
+        raise LimitExceeded("name is too complex to demangle") from None
+
+
+def _render_borland(text: str, symbol: BorlandSymbol) -> Demangled:
     budget = Budget()
     evidence = borland_evidence(symbol)
     if symbol.rtti is not None:

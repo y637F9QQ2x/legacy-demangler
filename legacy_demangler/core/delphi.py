@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
+from types import MappingProxyType
 from typing import AbstractSet, List, Optional, Sequence, Tuple
 
 from .borland import (
@@ -50,7 +51,7 @@ from .borland import (
     parse_borland_symbol,
 )
 from .declarator import FUNDAMENTALS, Array, Function, MemberPointer, Named, Pointer, Type, render
-from .errors import ParseError
+from .errors import LimitExceeded, ParseError
 from .model import DELPHI, KIND_DATA, KIND_FUNCTION, KIND_SPECIAL, Demangled, Signature
 from .reader import Budget
 
@@ -69,7 +70,7 @@ _UNIT_NAME = re.compile(r"[A-Z][a-z0-9_]*\Z")
 _GENERIC_ARITY = re.compile(r"__\d+\Z")
 _CLASS_NAME = re.compile(r"[TIE][A-Z]")
 
-_FUNDAMENTAL_NAMES = {
+_FUNDAMENTAL_NAMES = MappingProxyType({
     "void": "void",
     "bool": "Boolean",
     "char": "AnsiChar",
@@ -88,8 +89,8 @@ _FUNDAMENTAL_NAMES = {
     "double": "Double",
     "long double": "Extended",
     "...": "...",
-}
-_SYSTEM_NAMES = {
+})
+_SYSTEM_NAMES = MappingProxyType({
     "AnsiString": "AnsiString",
     "UnicodeString": "string",
     "WideString": "WideString",
@@ -99,9 +100,9 @@ _SYSTEM_NAMES = {
     "Currency": "Currency",
     "Comp": "Comp",
     "TDateTime": "TDateTime",
-}
-_POINTER_NAMES = {"void": "Pointer", "char": "PAnsiChar", "wchar_t": "PWideChar"}
-_CONVENTIONS = {"__stdcall": "stdcall", "__fortran": "fortran", "__msfastcall": "msfastcall", "__interrupt": "interrupt"}
+})
+_POINTER_NAMES = MappingProxyType({"void": "Pointer", "char": "PAnsiChar", "wchar_t": "PWideChar"})
+_CONVENTIONS = MappingProxyType({"__stdcall": "stdcall", "__fortran": "fortran", "__msfastcall": "msfastcall", "__interrupt": "interrupt"})
 
 
 # ----------------------------------------------------------------- type names
@@ -270,6 +271,13 @@ def _parameter_list(parameters: Sequence[Type]) -> str:
 
 def render_delphi(text: str, symbol: BorlandSymbol) -> Demangled:
     """Render a parsed Borland name as a Delphi path with a Delphi-style parameter list."""
+    try:
+        return _render_delphi(text, symbol)
+    except (RecursionError, MemoryError):
+        raise LimitExceeded("name is too complex to demangle") from None
+
+
+def _render_delphi(text: str, symbol: BorlandSymbol) -> Demangled:
     budget = Budget()
     evidence = borland_evidence(symbol)
     if symbol.rtti is not None:

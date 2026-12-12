@@ -12,7 +12,7 @@ import binaryninja as bn
 
 from . import bn_adapter as adapter
 from .core.errors import Cancelled, DemangleError
-from .core.model import BORLAND, CODEWARRIOR, DELPHI, GNU_V2, SCHEME_TITLES
+from .core.model import BORLAND, DELPHI, SCHEME_TITLES
 from .core.options import AUTO, GROUP, GROUP_TITLE, SETTINGS, Options
 
 __all__ = ["command_table", "register"]
@@ -145,12 +145,6 @@ def _styles(summary: adapter.ApplySummary, options: Options) -> List[str]:
         style = "Delphi paths" if borland == DELPHI else "C++ signatures"
         basis = "chosen by the Borland Name Style setting" if options.borland_style != AUTO else "chosen from this binary's names"
         out.append(f"Borland-mangled names are written as {style} ({basis}).")
-    cfront = summary.preferences.get("cfront")
-    if cfront and schemes & {CODEWARRIOR, GNU_V2}:
-        out.append(
-            f"Names valid in both CodeWarrior and GNU v2 are written as {SCHEME_TITLES[cfront]} "
-            "(this binary's unambiguous names, or the fallback setting)."
-        )
     return out
 
 
@@ -193,8 +187,8 @@ def _summary_text(summary: adapter.ApplySummary, options: Optional[Options] = No
             text = f"Examined {_plural(summary.examined, 'symbol')}; nothing was renamed."
         else:
             text = (
-                f"Examined {_plural(summary.examined, 'symbol')}; none has a Borland, Delphi, Watcom, "
-                "CodeWarrior or GNU v2 mangled name in an enabled scheme."
+                f"Examined {_plural(summary.examined, 'symbol')}; none has a Borland, Delphi or "
+                "CodeWarrior mangled name in an enabled scheme."
             )
         return text + skipped_text
     parts = [
@@ -381,11 +375,17 @@ def show_report(bv: Any) -> None:
 
 @_command(REVERT)
 def revert_names(bv: Any) -> None:
-    lock = _acquire(bv)
-    try:
-        summary = adapter.revert(bv)
-    finally:
-        lock.release()
+    def work(task: _Task) -> None:
+        # Up to MAX_ENTRIES recorded names: off the UI thread, cancellable (one undo step).
+        summary = adapter.revert(bv, task.set_progress, task.is_cancelled)
+        text = _revert_text(summary)
+        _on_main_thread(lambda: _message(bv, REVERT, text))
+
+    _start(bv, REVERT, work, "nothing was changed.")
+
+
+def _revert_text(summary: adapter.RevertSummary) -> str:
+    """What Revert Demangled Names did, for the message box."""
     parts = []
     if summary.restored or summary.changed_since or not (summary.comments or summary.types_removed or summary.types_kept):
         parts.append(f"Restored {_plural(summary.restored, 'original name')}.")
@@ -402,7 +402,7 @@ def revert_names(bv: Any) -> None:
             f"{'was' if summary.types_kept == 1 else 'were'} kept: Binary Ninja cannot remove a user prototype "
             "(use Undo right after a command to discard them)."
         )
-    _message(bv, REVERT, text.strip())
+    return text.strip()
 
 
 # ---------------------------------------------------------------------- validity
@@ -427,7 +427,7 @@ def command_table() -> List[Tuple[str, str, str, Callable[..., None], Optional[C
         (
             "global",
             MENU + DEMANGLE_ALL,
-            "Rename every symbol with a Borland, Delphi, Watcom, CodeWarrior or GNU v2 mangled name (one undo step)",
+            "Rename every symbol with a Borland, Delphi or CodeWarrior mangled name (one undo step)",
             demangle_symbols,
             None,
         ),
@@ -473,7 +473,8 @@ def _register_settings() -> None:
     settings = bn.Settings()
     settings.register_group(GROUP, GROUP_TITLE)
     for key, properties in SETTINGS:
-        if not settings.register_setting(key, json.dumps(properties)):
+        # False for a key that already exists (the plugin installed twice) is not a problem.
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
             adapter.get_logger().log_warn(f"could not register setting {key}")
 
 

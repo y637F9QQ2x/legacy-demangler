@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-from .model import BORLAND, CODEWARRIOR, DELPHI, GNU_V2, SCHEME_TITLES, SCHEMES, WATCOM
+from .model import BORLAND, CODEWARRIOR, DELPHI, SCHEME_TITLES, SCHEMES
 
 __all__ = [
     "AUTO",
     "BORLAND_STYLES",
-    "CFRONT_PREFERENCES",
     "GROUP",
     "GROUP_TITLE",
     "KEEP",
@@ -19,7 +19,6 @@ __all__ = [
     "KEY_AUTOMATIC",
     "KEY_AUTOMATIC_PARAMETERS",
     "KEY_BORLAND_STYLE",
-    "KEY_CFRONT_PREFERENCE",
     "KEY_GUESS_PROTOTYPES",
     "KEY_LEADING_UNDERSCORE",
     "KEY_MW_EXTENSIONS",
@@ -38,18 +37,14 @@ AUTO = "auto"
 STRIP = "strip"
 KEEP = "keep"
 BORLAND_STYLES: Tuple[str, ...] = (AUTO, BORLAND, DELPHI)
-CFRONT_PREFERENCES: Tuple[str, ...] = (CODEWARRIOR, GNU_V2)
 UNDERSCORE_MODES: Tuple[str, ...] = (AUTO, STRIP, KEEP)
 
-SCHEME_KEYS: Mapping[str, str] = {
+SCHEME_KEYS: Mapping[str, str] = MappingProxyType({
     BORLAND: f"{GROUP}.enableBorland",
     DELPHI: f"{GROUP}.enableDelphi",
-    WATCOM: f"{GROUP}.enableWatcom",
     CODEWARRIOR: f"{GROUP}.enableCodeWarrior",
-    GNU_V2: f"{GROUP}.enableGnuV2",
-}
+})
 KEY_BORLAND_STYLE = f"{GROUP}.borlandStyle"
-KEY_CFRONT_PREFERENCE = f"{GROUP}.cfrontPreference"
 KEY_LEADING_UNDERSCORE = f"{GROUP}.leadingUnderscore"
 KEY_MW_EXTENSIONS = f"{GROUP}.metrowerksExtensions"
 KEY_AUTOMATIC = f"{GROUP}.automaticDemangling"
@@ -67,11 +62,11 @@ _APPLIES = (
     " it can also be set for one file (Open with Options) or project."
 )
 
-_SCHEME_NOTES = {
+_SCHEME_NOTES = MappingProxyType({
     BORLAND: " Turning this off while Delphi stays on writes every Borland-mangled name as a Delphi path.",
     DELPHI: " Turning this off while Borland C++ stays on writes every Borland-mangled name as a C++"
     " signature, whatever Borland Name Style says.",
-}
+})
 
 
 def uses_leading_underscore(platform: Optional[str]) -> bool:
@@ -115,21 +110,9 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = tuple(_scheme_setting(scheme)
         },
     ),
     (
-        KEY_CFRONT_PREFERENCE,
-        {
-            "title": "Fallback for Names Valid in Both CodeWarrior and GNU v2",
-            "type": "string",
-            "default": CODEWARRIOR,
-            "enum": list(CFRONT_PREFERENCES),
-            "enumDescriptions": ["CodeWarrior, e.g. get() for get__Fv", "GNU v2 (g++ 2.x), e.g. get(void) for get__Fv"],
-            "description": "Scheme used for names that both CodeWarrior and GNU v2 accept (for example get__Fv) "
-            "when the binary's other names do not show which compiler built it." + _APPLIES,
-        },
-    ),
-    (
         KEY_LEADING_UNDERSCORE,
         {
-            "title": "Leading Underscore of GNU v2 and CodeWarrior Names",
+            "title": "Leading Underscore of CodeWarrior Names",
             "type": "string",
             "default": AUTO,
             "enum": list(UNDERSCORE_MODES),
@@ -139,10 +122,9 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = tuple(_scheme_setting(scheme)
                 "Strip one leading underscore on every platform (unprefixed names are recognized too)",
                 "Never strip it",
             ],
-            "description": "g++ 2.x and CodeWarrior on some targets prefix every symbol with an underscore "
-            "(_bar__3fooi for foo::bar(int)), like c++filt --strip-underscore. Export tables omit it, so a name "
-            "that is a constructor, destructor, operator or special form as written (__ct__3FooFv) keeps that "
-            "meaning." + _APPLIES,
+            "description": "CodeWarrior on some targets prefixes every symbol with an underscore "
+            "(_bar__3fooFi for foo::bar(int)). Export tables omit it, so a name that is a constructor, "
+            "destructor, operator or special form as written (__ct__3FooFv) keeps that meaning." + _APPLIES,
         },
     ),
     (
@@ -186,12 +168,11 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = tuple(_scheme_setting(scheme)
             "type": "boolean",
             "default": True,
             "description": "Give functions a prototype (parameters, return type, calling convention and this "
-            "pointer) and data symbols a variable type when the mangled name determines them completely. Only "
-            "Watcom names and GNU v2 / CodeWarrior template functions encode the return type; other functions "
-            "get no prototype, because one returning a string, interface or structure takes a hidden result "
-            "argument the name does not show (see Guess Prototypes Without Return Types). The commands only "
-            "replace types that were not set by the user; automatic demangling hands the type to Binary Ninja "
-            "with the name." + _APPLIES,
+            "pointer) when the mangled name determines it completely. Only CodeWarrior names that end with a "
+            "return type (template function instances) encode it; other functions get no prototype, because one "
+            "returning a string, interface or structure takes a hidden result argument the name does not show "
+            "(see Guess Prototypes Without Return Types). The commands only replace types that were not set by "
+            "the user; automatic demangling hands the type to Binary Ninja with the name." + _APPLIES,
         },
     ),
     (
@@ -201,7 +182,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = tuple(_scheme_setting(scheme)
             "type": "boolean",
             "default": False,
             "description": "With Apply Types from Demangled Names, also give functions whose mangled name does not "
-            "encode the return type (Borland, Delphi, most GNU v2 and CodeWarrior names) a prototype built from "
+            "encode the return type (Borland, Delphi and most CodeWarrior names) a prototype built from "
             "the parameter list, with the return type left to analysis. The guess is wrong for functions that "
             "return a string, dynamic array, interface, Variant, large record or class by value: the compiler "
             "passes the result as a hidden argument the name does not show, so the parameters are misplaced."
@@ -232,7 +213,6 @@ class Options:
 
     schemes: Tuple[str, ...] = SCHEMES
     borland_style: str = AUTO
-    cfront_preference: str = CODEWARRIOR
     add_comments: bool = False
     automatic: bool = True
     automatic_parameters: bool = True
@@ -247,8 +227,6 @@ class Options:
         object.__setattr__(self, "schemes", schemes)
         if self.borland_style not in BORLAND_STYLES:
             object.__setattr__(self, "borland_style", AUTO)
-        if self.cfront_preference not in CFRONT_PREFERENCES:
-            object.__setattr__(self, "cfront_preference", CODEWARRIOR)
         if self.leading_underscore not in UNDERSCORE_MODES:
             object.__setattr__(self, "leading_underscore", AUTO)
 
@@ -264,14 +242,14 @@ class Options:
 
     def static_preferences(self) -> Dict[str, str]:
         """Family preferences that do not depend on the binary."""
-        preferences = {"cfront": self.cfront_preference}
+        preferences: Dict[str, str] = {}
         if self.borland_style != AUTO:
             preferences["borland"] = self.borland_style
         return preferences
 
     def effective_preferences(self, voted: Mapping[str, str]) -> Dict[str, str]:
         """Combine binary-wide votes (see :func:`~.detector.preferred_schemes`) with the options."""
-        preferences = {"cfront": voted.get("cfront", self.cfront_preference)}
+        preferences: Dict[str, str] = {}
         if self.borland_style != AUTO:
             preferences["borland"] = self.borland_style
         elif "borland" in voted:
@@ -295,7 +273,6 @@ class Options:
         return cls(
             schemes=enabled,
             borland_style=text(KEY_BORLAND_STYLE, base.borland_style),
-            cfront_preference=text(KEY_CFRONT_PREFERENCE, base.cfront_preference),
             add_comments=flag(KEY_ADD_COMMENTS, base.add_comments),
             automatic=flag(KEY_AUTOMATIC, base.automatic),
             automatic_parameters=flag(KEY_AUTOMATIC_PARAMETERS, base.automatic_parameters),

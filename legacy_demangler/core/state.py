@@ -12,16 +12,22 @@ printed it), so the type can be recognized as unchanged when reverting.  An
 entry for a symbol the plugin did not rename (it already had the demangled
 name, for example from automatic demangling, and only got a comment or a
 type) has eight items: the type (or ``null``) and ``false``.
+
+Records written by the first release stay readable: their entries for Watcom
+and GNU v2 names (:data:`~.model.RETIRED_SCHEMES`) are kept, so the names that
+release changed can still be reverted, and their ``cfront`` preference (the
+choice between CodeWarrior and GNU v2) is ignored.
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .errors import StateError
-from .model import SCHEMES
+from .model import BORLAND, DELPHI, RETIRED_SCHEMES, SCHEMES
 
 __all__ = [
     "MAX_ENTRIES",
@@ -29,8 +35,10 @@ __all__ = [
     "STATE_VERSION",
     "TYPE_KINDS",
     "AppliedName",
+    "NewerStateError",
     "dumps",
     "load_preferences",
+    "load_record",
     "loads",
     "merge",
 ]
@@ -40,8 +48,15 @@ MAX_ENTRIES = 500_000
 MAX_STATE_BYTES = 256 * 1024 * 1024
 _MAX_NAME = 65536
 _MAX_ADDRESS = (1 << 64) - 1
-_FAMILIES = ("borland", "cfront")
+#: The schemes a family preference may name (a family only chooses among its own schemes).
+_FAMILIES: Mapping[str, Tuple[str, ...]] = MappingProxyType({"borland": (BORLAND, DELPHI)})
+#: Schemes an entry may name: the current ones and those an older version recorded.
+_RECORDED_SCHEMES = frozenset(SCHEMES + RETIRED_SCHEMES)
 TYPE_KINDS = ("function", "data")
+
+
+class NewerStateError(StateError):
+    """The stored record was written by a newer version of the plugin."""
 
 
 @dataclass(frozen=True)
@@ -98,7 +113,7 @@ def _entry(value: Any) -> Optional[AppliedName]:
     for text in (raw_name, short_name, full_name):
         if not isinstance(text, str) or not 0 < len(text) <= _MAX_NAME:
             return None
-    if scheme not in SCHEMES:
+    if not isinstance(scheme, str) or scheme not in _RECORDED_SCHEMES:
         return None
     if comment is not None and (not isinstance(comment, str) or len(comment) > _MAX_NAME):
         return None
@@ -111,7 +126,7 @@ def _clean_preferences(value: Any) -> Dict[str, str]:
     return {
         family: scheme
         for family, scheme in value.items()
-        if family in _FAMILIES and isinstance(scheme, str) and scheme in SCHEMES
+        if family in _FAMILIES and isinstance(scheme, str) and scheme in _FAMILIES[family]
     }
 
 
@@ -147,6 +162,8 @@ def _record(text: Any) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise StateError("stored record has an unexpected shape")
     version = data.get("version")
+    if isinstance(version, int) and not isinstance(version, bool) and version > STATE_VERSION:
+        raise NewerStateError(f"the record was written by a newer version (record version {version})")
     if version != STATE_VERSION:
         raise StateError(f"unsupported record version {version!r}")
     if not isinstance(data.get("applied"), list):
@@ -156,16 +173,20 @@ def _record(text: Any) -> Dict[str, Any]:
     return data
 
 
-def loads(text: Any) -> List[AppliedName]:
-    """The renamed symbols in a stored record; ``None``/empty means no record."""
-    if text is None or text == "":
-        return []
+def _entries(data: Mapping[str, Any]) -> List[AppliedName]:
     out: Dict[Tuple[int, str], AppliedName] = {}
-    for value in _record(text)["applied"]:
+    for value in data["applied"]:
         entry = _entry(value)
         if entry is not None:
             out[entry.key] = entry
     return list(out.values())
+
+
+def loads(text: Any) -> List[AppliedName]:
+    """The renamed symbols in a stored record; ``None``/empty means no record."""
+    if text is None or text == "":
+        return []
+    return _entries(_record(text))
 
 
 def load_preferences(text: Any) -> Dict[str, str]:
@@ -173,6 +194,14 @@ def load_preferences(text: Any) -> Dict[str, str]:
     if text is None or text == "":
         return {}
     return _clean_preferences(_record(text).get("preferences"))
+
+
+def load_record(text: Any) -> Tuple[List[AppliedName], Dict[str, str]]:
+    """``(loads(text), load_preferences(text))``, parsing the record only once."""
+    if text is None or text == "":
+        return [], {}
+    data = _record(text)
+    return _entries(data), _clean_preferences(data.get("preferences"))
 
 
 def merge(existing: Sequence[AppliedName], added: Sequence[AppliedName]) -> List[AppliedName]:

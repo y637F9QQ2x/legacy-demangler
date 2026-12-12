@@ -48,10 +48,10 @@ def test_split_with_other_separator():
 
 
 def test_demangled_properties():
-    result = Demangled("gnu_v2", "bar__3foo", "foo::bar(void)", "foo::bar")
+    result = Demangled("codewarrior", "bar__3fooFv", "foo::bar()", "foo::bar")
     assert result.components == ("foo", "bar")
-    assert result.title == "GNU v2"
-    special = Demangled("gnu_v2", "_vt$a$b", "a::b virtual table", "a::b virtual table", KIND_SPECIAL)
+    assert result.title == "CodeWarrior"
+    special = Demangled("codewarrior", "__vt__Q21a1b", "a::b virtual table", "a::b virtual table", KIND_SPECIAL)
     assert special.components == ("a::b virtual table",)
     delphi = Demangled("delphi", "@A@b", "A.b", "A.b", KIND_DATA, ".")
     assert delphi.components == ("A", "b")
@@ -62,4 +62,12 @@ def test_demangled_properties():
 
 def test_scheme_titles_cover_all_schemes():
     assert set(SCHEME_TITLES) == set(SCHEMES)
-    assert len(SCHEMES) == 5
+    assert SCHEMES == ("codewarrior", "borland", "delphi")
+
+
+def test_retired_schemes_are_only_known_to_old_records():
+    from legacy_demangler.core.model import RETIRED_SCHEMES
+
+    assert RETIRED_SCHEMES == ("watcom", "gnu_v2")
+    assert not set(RETIRED_SCHEMES) & set(SCHEMES)
+    assert not set(RETIRED_SCHEMES) & set(SCHEME_TITLES)

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import List, Optional, Sequence
 
 from .model import SCHEME_TITLES, Demangled
 
 __all__ = [
+    "MAX_CELL_LENGTH",
+    "MAX_REPORT_BYTES",
     "MAX_REPORT_ROWS",
     "STATUSES",
     "STATUS_CURRENT",
@@ -23,6 +26,10 @@ __all__ = [
 ]
 
 MAX_REPORT_ROWS = 20000
+#: Longest text shown in one cell of a preview row (longer text is cut and ends with "...").
+MAX_CELL_LENGTH = 1024
+#: Size (characters) after which a preview lists no further rows.
+MAX_REPORT_BYTES = 16 * 1024 * 1024
 
 #: What Demangle All Symbols would do with a symbol (the report's Status column).
 STATUS_RENAME = "will be renamed"
@@ -51,11 +58,24 @@ class ReportRow:
 
 
 def _code(text: str) -> str:
-    """A Markdown code span that is safe inside a table cell (GFM escapes ``|`` as ``\\|``)."""
+    """A Markdown code span that is safe inside a table cell (GFM escapes ``|`` as ``\\|``).
+
+    The fence is one backtick longer than the longest run of backticks in the
+    text, so the text can never close the span early, and the padding keeps a
+    backtick at either end from merging with the fence.
+    """
     text = text.replace("|", "\\|")
-    fence = "``" if "`" in text else "`"
-    pad = " " if "`" in text else ""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if longest else ""
     return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def _clip(text: str) -> str:
+    """``text`` cut to :data:`MAX_CELL_LENGTH` characters (marked with ``...``)."""
+    if len(text) > MAX_CELL_LENGTH:
+        return text[:MAX_CELL_LENGTH] + "..."
+    return text
 
 
 def _address(address: Optional[int]) -> str:
@@ -102,9 +122,6 @@ def render_markdown(title: str, rows: Sequence[ReportRow], total: Optional[int] 
         lines.append("No mangled names were found.")
         return "\n".join(lines) + "\n"
     shown = rows[:MAX_REPORT_ROWS]
-    lines.append(_summary(rows, total))
-    if total > len(shown):
-        lines.append(f"Only the first {len(shown)} are listed.")
     with_status = any(row.status for row in shown)
     with_types = any(row.type_text for row in shown)
     header = "| Address | Scheme | Mangled | Demangled |"
@@ -115,19 +132,28 @@ def render_markdown(title: str, rows: Sequence[ReportRow], total: Optional[int] 
     if with_types:
         header += " Type to apply |"
         rule += "---|"
-    lines.extend(["", header, rule])
     address = _address_link if links else _address
+    body: List[str] = []
+    size = 0
     for row in shown:
         result = row.result
         line = (
             f"| {address(row.address)} | {SCHEME_TITLES.get(result.scheme, result.scheme)} "
-            f"| {_code(result.mangled)} | {_code(result.full)} |"
+            f"| {_code(_clip(result.mangled))} | {_code(_clip(result.full))} |"
         )
         if with_status:
-            line += f" {_code(row.current) if row.current else '-'} | {row.status or '-'} |"
+            line += f" {_code(_clip(row.current)) if row.current else '-'} | {row.status or '-'} |"
         if with_types:
-            line += f" {_code(row.type_text) if row.type_text else '-'} |"
-        lines.append(line)
+            line += f" {_code(_clip(row.type_text)) if row.type_text else '-'} |"
+        size += len(line) + 1
+        if size > MAX_REPORT_BYTES:
+            break
+        body.append(line)
+    lines.append(_summary(rows, total))
+    if total > len(body):
+        lines.append(f"Only the first {len(body)} are listed.")
+    lines.extend(["", header, rule])
+    lines.extend(body)
     return "\n".join(lines) + "\n"
 
 
@@ -139,20 +165,31 @@ def render_text(title: str, rows: Sequence[ReportRow], total: Optional[int] = No
         lines.append("No mangled names were found.")
         return "\n".join(lines) + "\n"
     shown = rows[:MAX_REPORT_ROWS]
-    lines.append(_summary(rows, total))
-    if total > len(shown):
-        lines.append(f"Only the first {len(shown)} are listed.")
+    body: List[str] = []
+    listed = 0
+    size = 0
     for row in shown:
         result = row.result
-        lines.append(f"{_address(row.address)}  [{SCHEME_TITLES.get(result.scheme, result.scheme)}]  {result.mangled}")
-        lines.append(f"    {result.full}")
+        block = [
+            f"{_address(row.address)}  [{SCHEME_TITLES.get(result.scheme, result.scheme)}]  {_clip(result.mangled)}",
+            f"    {_clip(result.full)}",
+        ]
         if row.status:
-            current = f"current name {row.current}; " if row.current else ""
-            lines.append(f"    ({current}{row.status})")
+            current = f"current name {_clip(row.current)}; " if row.current else ""
+            block.append(f"    ({current}{row.status})")
         if row.type_text:
-            lines.append(f"    type to apply: {row.type_text}")
+            block.append(f"    type to apply: {_clip(row.type_text)}")
         if row.comment:
-            lines.append("    adds the signature comment")
+            block.append("    adds the signature comment")
+        size += sum(len(line) + 1 for line in block)
+        if size > MAX_REPORT_BYTES:
+            break
+        body.extend(block)
+        listed += 1
+    lines.append(_summary(rows, total))
+    if total > listed:
+        lines.append(f"Only the first {listed} are listed.")
+    lines.extend(body)
     return "\n".join(lines) + "\n"
 
 

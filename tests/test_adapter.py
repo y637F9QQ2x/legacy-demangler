@@ -8,8 +8,8 @@ import pytest
 
 from legacy_demangler import bn_adapter as adapter
 from legacy_demangler.core.errors import Cancelled
-from legacy_demangler.core.model import BORLAND, CODEWARRIOR, DELPHI, GNU_V2, WATCOM
-from legacy_demangler.core.options import KEY_ADD_COMMENTS, KEY_CFRONT_PREFERENCE, SCHEME_KEYS, SETTINGS, Options
+from legacy_demangler.core.model import BORLAND, CODEWARRIOR, DELPHI
+from legacy_demangler.core.options import KEY_ADD_COMMENTS, KEY_BORLAND_STYLE, SCHEME_KEYS, SETTINGS, Options
 
 
 def _view(bn, names, *, start=0x1000, step=0x10, sym_type=None):
@@ -42,45 +42,45 @@ def test_read_options_defaults_without_schema(bn):
 def test_read_options_reads_settings(bn):
     settings = _register_settings(bn)
     assert adapter.read_options() == Options()
-    settings.set_bool(SCHEME_KEYS[WATCOM], False)
+    settings.set_bool(SCHEME_KEYS[CODEWARRIOR], False)
     settings.set_bool(KEY_ADD_COMMENTS, True)
-    settings.set_string(KEY_CFRONT_PREFERENCE, GNU_V2)
+    settings.set_string(KEY_BORLAND_STYLE, DELPHI)
     options = adapter.read_options()
-    assert WATCOM not in options.schemes
+    assert CODEWARRIOR not in options.schemes
     assert options.add_comments is True
-    assert options.cfront_preference == GNU_V2
+    assert options.borland_style == DELPHI
 
 
 # -------------------------------------------------------- demangle symbols
 
 
 def test_demangle_symbols_renames_and_records(bn):
-    bv = _view(bn, ["bar__3fooi", "_$_3foo", "foo__Fi", "main", "@xmsg@raise$qv"])
+    bv = _view(bn, ["bar__3fooFi", "__dt__3fooFv", "foo__Fi", "main", "@note@raise$qv"])
     summary = adapter.demangle_symbols(bv, Options())
     assert summary.examined == 5
     assert summary.renamed == 4
     assert summary.comments == 0
-    assert summary.by_scheme == {GNU_V2: 3, BORLAND: 1}
-    # gnu-only names vote, so the ambiguous foo__Fi follows GNU v2.
-    assert summary.preferences["cfront"] == GNU_V2
+    assert summary.by_scheme == {CODEWARRIOR: 3, BORLAND: 1}
+    # A __cdecl member function is C++Builder code: Borland names are written as C++.
+    assert summary.preferences == {"borland": BORLAND}
     symbols = _by_raw(bv)
-    assert symbols["bar__3fooi"].short_name == "foo::bar"
-    assert symbols["bar__3fooi"].full_name == "foo::bar(int)"
-    assert symbols["bar__3fooi"].auto is False
-    assert symbols["_$_3foo"].short_name == "foo::~foo"
-    assert symbols["@xmsg@raise$qv"].full_name == "xmsg::raise()"
+    assert symbols["bar__3fooFi"].short_name == "foo::bar"
+    assert symbols["bar__3fooFi"].full_name == "foo::bar(int)"
+    assert symbols["bar__3fooFi"].auto is False
+    assert symbols["__dt__3fooFv"].short_name == "foo::~foo"
+    assert symbols["@note@raise$qv"].full_name == "note::raise()"
     assert symbols["main"].short_name == "main" and symbols["main"].auto is True
     # One undo step, symbols modified in bulk.
     assert bv.events == [("transaction_begin", None), ("bulk_begin", None), ("bulk_end", None), ("transaction_commit", None)]
     assert len(bv.undo_stack) == 1
     assert adapter.has_state(bv)
     entries, preferences = adapter.load_state(bv)
-    assert {entry.raw_name for entry in entries} == {"bar__3fooi", "_$_3foo", "foo__Fi", "@xmsg@raise$qv"}
-    assert preferences["cfront"] == GNU_V2
+    assert {entry.raw_name for entry in entries} == {"bar__3fooFi", "__dt__3fooFv", "foo__Fi", "@note@raise$qv"}
+    assert preferences == {"borland": BORLAND}
 
 
 def test_demangle_symbols_comments_only_where_empty(bn):
-    bv = _view(bn, ["bar__3fooi", "foo__Fi"])
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi"])
     bv.set_comment_at(0x1010, "keep me")
     summary = adapter.demangle_symbols(bv, Options(add_comments=True))
     assert summary.comments == 1
@@ -89,19 +89,19 @@ def test_demangle_symbols_comments_only_where_empty(bn):
 
 
 def test_demangle_symbols_respects_enabled_schemes(bn):
-    bv = _view(bn, ["bar__3fooi", "@xmsg@raise$qv", "W?a$ni"])
-    summary = adapter.demangle_symbols(bv, Options(schemes=(WATCOM,)))
-    assert summary.by_scheme == {WATCOM: 1}
+    bv = _view(bn, ["bar__3fooFi", "@note@raise$qv", "@Forms@Application"])
+    summary = adapter.demangle_symbols(bv, Options(schemes=(DELPHI,)))
+    assert summary.by_scheme == {DELPHI: 2}
     symbols = _by_raw(bv)
-    assert symbols["W?a$ni"].short_name == "a"
-    assert symbols["bar__3fooi"].auto is True
+    assert symbols["@Forms@Application"].short_name == "Forms.Application"
+    assert symbols["bar__3fooFi"].auto is True
 
 
 def test_demangle_symbols_skips_user_and_already_demangled(bn):
     bv = _view(bn, [])
-    bv.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1000, "bar__3fooi"))
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1000, "bar__3fooFi"))
     bv.define_auto_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1010, "foo", "foo(int)", "foo__Fi"))
-    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.LocalLabelSymbol, 0x1020, "baz__3fooi"))
+    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.LocalLabelSymbol, 0x1020, "baz__3fooFi"))
     bv.define_auto_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1030, "_Z3foov"))
     summary = adapter.demangle_symbols(bv, Options())
     assert summary.renamed == 0
@@ -111,17 +111,17 @@ def test_demangle_symbols_skips_user_and_already_demangled(bn):
 
 def test_demangle_symbols_keeps_iat_suffix(bn):
     bv = _view(bn, [])
-    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, 0x1000, "bar__3fooi@IAT", "bar__3fooi@IAT", "bar__3fooi"))
+    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, 0x1000, "bar__3fooFi@IAT", "bar__3fooFi@IAT", "bar__3fooFi"))
     summary = adapter.demangle_symbols(bv, Options())
     assert summary.renamed == 1
-    sym = _by_raw(bv)["bar__3fooi"]
+    sym = _by_raw(bv)["bar__3fooFi"]
     assert sym.short_name == "foo::bar@IAT"
     assert sym.full_name == "foo::bar(int)@IAT"
     assert sym.type == bn.SymbolType.ImportAddressSymbol
 
 
 def test_demangle_symbols_cancel_rolls_back(bn):
-    bv = _view(bn, ["bar__3fooi", "foo__Fi"])
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi"])
     with pytest.raises(Cancelled):
         adapter.demangle_symbols(bv, Options(), is_cancelled=lambda: True)
     assert all(sym.auto for sym in bv.get_symbols())
@@ -129,7 +129,7 @@ def test_demangle_symbols_cancel_rolls_back(bn):
 
 
 def test_demangle_symbols_reports_progress(bn):
-    bv = _view(bn, ["bar__3fooi"])
+    bv = _view(bn, ["bar__3fooFi"])
     seen = []
     adapter.demangle_symbols(bv, Options(), progress=seen.append)
     # Name resolution and the rename phase report separately.
@@ -156,7 +156,7 @@ def test_demangle_symbol_at(bn):
     found = adapter.demangle_symbol_at(bv, 0x1010, Options())
     assert len(found.renamed) == 1
     _, result = found.renamed[0]
-    assert result.scheme == CODEWARRIOR  # the default preference, no recorded votes
+    assert result.scheme == CODEWARRIOR
     assert _by_raw(bv)["foo__Fi"].full_name == "foo(int)"
     # Still offered (to explain), but nothing is left to do.
     assert adapter.has_mangled_symbol_at(bv, 0x1010, Options())
@@ -166,19 +166,21 @@ def test_demangle_symbol_at(bn):
 
 
 def test_demangle_symbol_at_uses_recorded_preferences(bn):
-    bv = _view(bn, ["bar__3fooi", "get__2T1"])
-    adapter.demangle_symbols(bv, Options(schemes=(GNU_V2,)))
-    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1100, "get__2T2"))
-    _, result = adapter.demangle_symbol_at(bv, 0x1100, Options()).renamed[0]
-    assert result.scheme == GNU_V2
-    assert result.full == "T2::get(void)"
+    bv = _view(bn, ["@System@@LStrAsg$qqrpvpxv", "@Classes@TList@Add$qqrpv"])
+    adapter.demangle_symbols(bv, Options())  # records Delphi paths
+    # The C++Builder runtime would now vote for C++ signatures, but the recorded choice wins.
+    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1100, "___CPPdebugHook"))
+    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1110, "@Unit1@TForm1@Button1Click$qqrp14System@TObject"))
+    _, result = adapter.demangle_symbol_at(bv, 0x1110, Options()).renamed[0]
+    assert result.scheme == DELPHI
+    assert result.full == "Unit1.TForm1.Button1Click(TObject)"
 
 
 # ------------------------------------------------------------------ revert
 
 
 def test_revert_restores_names_and_comments(bn):
-    bv = _view(bn, ["bar__3fooi", "foo__Fi", "@xmsg@raise$qv"])
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi", "@note@raise$qv"])
     adapter.demangle_symbols(bv, Options(add_comments=True))
     bv.set_comment_at(0x1010, "edited by the user")
     summary = adapter.revert(bv)
@@ -190,12 +192,12 @@ def test_revert_restores_names_and_comments(bn):
 
 
 def test_revert_keeps_names_changed_since(bn):
-    bv = _view(bn, ["bar__3fooi", "foo__Fi"])
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi"])
     adapter.demangle_symbols(bv, Options())
-    bv.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1000, "my_name", "my_name", "bar__3fooi"))
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1000, "my_name", "my_name", "bar__3fooFi"))
     summary = adapter.revert(bv)
     assert (summary.restored, summary.changed_since) == (1, 1)
-    assert _by_raw(bv)["bar__3fooi"].short_name == "my_name"
+    assert _by_raw(bv)["bar__3fooFi"].short_name == "my_name"
 
 
 def test_revert_without_state(bn):
@@ -215,18 +217,18 @@ def test_corrupt_state_is_ignored(bn):
 
 
 def test_collect_report_lists_every_mangled_name(bn):
-    bv = _view(bn, ["bar__3fooi", "main", "@xmsg@raise$qv"])
-    bv.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1100, "W?a$ni"))
+    bv = _view(bn, ["bar__3fooFi", "main", "@note@raise$qv"])
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1100, "baz__3fooFi"))
     markdown, plain, count = adapter.collect_report(bv, Options())
     assert count == 3
-    assert "foo::bar(int)" in plain and "xmsg::raise()" in plain and "int __near a" in plain
+    assert "foo::bar(int)" in plain and "note::raise()" in plain and "foo::baz(int)" in plain
     assert "main" not in plain.replace("Legacy Demangler", "")
     assert markdown.startswith("# Legacy Demangler: Mangled Symbols\n")
     assert (
-        "| [0x1000](binaryninja://?expr=0x1000) | GNU v2 | `bar__3fooi` | `foo::bar(int)` | `bar__3fooi` | will be renamed |"
+        "| [0x1000](binaryninja://?expr=0x1000) | CodeWarrior | `bar__3fooFi` | `foo::bar(int)` | `bar__3fooFi` | will be renamed |"
         in markdown
     )
-    assert "| `W?a$ni` | named by the user, skipped |" in markdown
+    assert "| `baz__3fooFi` | named by the user, skipped |" in markdown
     assert "3 mangled symbols: 2 will be renamed, 1 named by the user, skipped." in markdown
     # Reporting never changes the view.
     assert bv.undo_stack == [] and all(sym.short_name == sym.raw_name for sym in bv.get_symbols())
@@ -248,7 +250,7 @@ def test_describe_name(bn):
 def test_automatic_name():
     from legacy_demangler.core.plan import demangle_one
 
-    result = demangle_one("bar__3fooi", Options(schemes=(GNU_V2,)))
+    result = demangle_one("bar__3fooFi")
     assert adapter.automatic_name(result, False) == ["foo", "bar"]
     assert adapter.automatic_name(result, True) == ["foo", "bar(int)"]
 
@@ -262,20 +264,21 @@ def test_demangler_class_dispatch(bn):
     result = bn.demangle_any("@Classes@TList@Add$qqrpv")
     assert result is not None and result.type is None
     assert str(result.name) == "Classes.TList.Add(Pointer)"
-    result = bn.demangle_any("bar__3fooi")
+    result = bn.demangle_any("bar__3fooFi")
     assert result.name.name == ["foo", "bar(int)"]
     demangler = bn.Demangler._registered_demanglers[-1]
-    assert demangler.is_mangled_string("W?a$ni")
+    assert demangler.is_mangled_string("@Forms@Application")
+    assert not demangler.is_mangled_string("W?a$ni")  # Watcom names are no longer demangled
     assert not demangler.is_mangled_string(None)
     assert not demangler.is_mangled_string("x" * 20000)
     assert demangler.demangle(12345) is None
 
 
 def test_demangler_class_without_parameters(bn):
-    cls = adapter.demangler_class(Options(automatic_parameters=False, schemes=(GNU_V2,)))
+    cls = adapter.demangler_class(Options(automatic_parameters=False, schemes=(CODEWARRIOR,)))
     cls.register()
-    assert bn.demangle_any("bar__3fooi").name.name == ["foo", "bar"]
-    assert bn.demangle_any("@xmsg@raise$qv") is None
+    assert bn.demangle_any("bar__3fooFi").name.name == ["foo", "bar"]
+    assert bn.demangle_any("@note@raise$qv") is None
 
 
 # ----------------------------------------------------------------- helpers
@@ -292,3 +295,185 @@ def test_get_logger_is_tagged(bn):
     adapter.get_logger(bv).log_info("hello")
     assert ("info", adapter.LOGGER_NAME, "hello") in bn.log.messages
     assert (bv.file.session_id, adapter.LOGGER_NAME) in bn.log.Logger.created
+
+
+# ------------------------------------------------- names no rendering can write
+
+#: 71 characters whose Borland rendering would pass the output cap.
+AMPLIFIED = "@f$q" + "pq" * 6 + "i" + "t1t1t1$v" * 6 + "t1" * 3
+
+
+def test_a_name_too_long_to_render_does_not_break_the_commands(bn):
+    bv = _view(bn, ["bar__3fooFi", "@Classes@TList@Add$qqrpv", AMPLIFIED])
+    summary = adapter.demangle_symbols(bv, Options())
+    assert summary.renamed == 2
+    symbols = _by_raw(bv)
+    assert symbols["bar__3fooFi"].short_name == "foo::bar"
+    assert symbols["@Classes@TList@Add$qqrpv"].short_name == "Classes.TList.Add"
+    assert symbols[AMPLIFIED].auto and symbols[AMPLIFIED].short_name == AMPLIFIED
+    _, plain, count = adapter.collect_report(bv, Options())
+    assert count == 2 and AMPLIFIED not in plain
+    outcome = adapter.demangle_symbol_at(bv, 0x1020, Options())
+    assert outcome.renamed == [] and outcome.skipped == []
+    assert not adapter.has_mangled_symbol_at(bv, 0x1020, Options())
+    _, _, found = adapter.describe_name(AMPLIFIED, Options(), bv=bv)
+    assert found == []
+
+
+# ------------------------------------------------- progress, cancellation, caching
+
+
+def test_classification_reports_progress_and_can_be_cancelled(bn):
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi"])
+    with pytest.raises(Cancelled):
+        adapter.demangle_symbols(bv, Options(), is_cancelled=lambda: True)
+    assert bv.symbol_calls == [] and bv.undo_stack == []
+    seen = []
+    adapter.demangle_symbols(bv, Options(), progress=seen.append)
+    assert seen[0] == "Legacy Demangler: classifying symbols (0/2)"
+    assert "Legacy Demangler: reading names (100%)" in seen
+    assert seen[-1] == "Legacy Demangler: updating symbols (2/2)"
+    seen = []
+    adapter.collect_report(bv, Options(), progress=seen.append)
+    assert "Legacy Demangler: preparing the preview (0/2)" in seen
+    with pytest.raises(Cancelled):
+        adapter.collect_report(bv, Options(), is_cancelled=lambda: True)
+
+
+def test_revert_reports_progress_and_can_be_cancelled(bn):
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi"])
+    adapter.demangle_symbols(bv, Options())
+    with pytest.raises(Cancelled):
+        adapter.revert(bv, is_cancelled=lambda: True)
+    # The transaction rolled back: still renamed and still recorded.
+    assert not any(sym.auto for sym in bv.get_symbols())
+    assert adapter.has_state(bv)
+    seen = []
+    summary = adapter.revert(bv, progress=seen.append, is_cancelled=lambda: False)
+    assert summary.restored == 2
+    assert seen == ["Legacy Demangler: restoring names (0/2)"]
+    assert all(sym.auto for sym in bv.get_symbols())
+
+
+def test_has_state_parses_the_record_once(bn, monkeypatch):
+    from types import SimpleNamespace
+
+    from legacy_demangler.core import state
+
+    bv = _view(bn, ["bar__3fooFi", "@Forms@Application"])
+    adapter.demangle_symbols(bv, Options())
+    calls = []
+
+    def loads(text, *args, **kwargs):
+        calls.append(1)
+        return json.loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(state, "json", SimpleNamespace(loads=loads, dumps=json.dumps))
+    assert adapter.has_state(bv) is True
+    assert len(calls) == 1
+    calls.clear()
+    entries, preferences = adapter.load_state(bv)
+    assert entries and preferences == {"borland": BORLAND}
+    assert len(calls) == 1
+
+
+def test_menu_checks_remember_the_names_they_examined(bn, monkeypatch):
+    adapter._is_mangled.cache_clear()
+    calls = []
+    real = adapter.candidates_for
+
+    def counting(name, options):
+        calls.append(name)
+        return real(name, options)
+
+    monkeypatch.setattr(adapter, "candidates_for", counting)
+    bv = _view(bn, ["main", "bar__3fooFi"])
+    try:
+        assert adapter.has_mangled_symbol_at(bv, 0x1010, Options())
+        assert not adapter.has_mangled_symbol_at(bv, 0x1000, Options())
+        assert calls == ["bar__3fooFi", "main"]
+        assert adapter.has_mangled_symbol_at(bv, 0x1010, Options())
+        assert not adapter.has_mangled_symbol_at(bv, 0x1000, Options())
+        assert calls == ["bar__3fooFi", "main"]  # answered from the cache
+        # Other options are other questions.
+        assert not adapter.has_mangled_symbol_at(bv, 0x1010, Options(schemes=(BORLAND,)))
+        assert calls == ["bar__3fooFi", "main", "bar__3fooFi"]
+    finally:
+        adapter._is_mangled.cache_clear()
+
+
+# ------------------------------------------------------------ stored record
+
+
+def test_a_record_from_a_newer_version_is_never_replaced(bn):
+    from legacy_demangler.core.errors import StateError
+
+    bv = _view(bn, ["bar__3fooFi"])
+    record = json.dumps({"version": 2, "applied": [], "preferences": {}})
+    bv.store_metadata(adapter.STATE_KEY, record)
+    with pytest.raises(StateError, match="newer Legacy Demangler"):
+        adapter.demangle_symbols(bv, Options())
+    with pytest.raises(StateError, match="newer Legacy Demangler"):
+        adapter.demangle_symbol_at(bv, 0x1000, Options())
+    assert bv.metadata_store == {adapter.STATE_KEY: record}
+    assert _by_raw(bv)["bar__3fooFi"].auto and bv.symbol_calls == []
+    # Reading it is still tolerant.
+    assert adapter.load_state(bv) == ([], {})
+    assert not adapter.has_state(bv)
+
+
+def test_an_unreadable_record_is_kept_before_it_is_replaced(bn):
+    bv = _view(bn, ["bar__3fooFi"])
+    bv.store_metadata(adapter.STATE_KEY, "{not json")
+    summary = adapter.demangle_symbols(bv, Options())
+    assert summary.renamed == 1
+    assert bv.metadata_store["legacy_demangler.state.unreadable"] == "{not json"
+    assert bn.log.find("warn", "legacy_demangler.state.unreadable")
+    assert adapter.has_state(bv)
+    # A kept record is never overwritten by a later one.
+    bv.store_metadata(adapter.STATE_KEY, "{again")
+    adapter.demangle_symbols(bv, Options())
+    assert bv.metadata_store["legacy_demangler.state.unreadable"] == "{not json"
+
+
+def test_the_record_limit_is_checked_before_anything_changes(bn, monkeypatch):
+    from legacy_demangler.core import state
+    from legacy_demangler.core.errors import StateError
+
+    monkeypatch.setattr(state, "MAX_ENTRIES", 1)
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi"])
+    with pytest.raises(StateError, match="too many renamed symbols"):
+        adapter.demangle_symbols(bv, Options())
+    assert bv.symbol_calls == [] and bv.undo_stack == []
+    assert not adapter.has_state(bv)
+
+
+def test_a_record_written_by_the_first_release_can_still_be_reverted(bn):
+    """Watcom and GNU v2 names that the first release renamed are restored, although they are no longer demangled."""
+    bv = _view(bn, [])
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1000, "foo::bar", "foo::bar(int)", "bar__3fooi"))
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, 0x1010, "a", "int __near a", "W?a$ni"))
+    bv.define_user_data_var(0x1010, bn.Type.int(4))
+    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1020, "foo__Fi"))
+    record = json.dumps({
+        "version": 1,
+        "applied": [
+            [0x1000, "bar__3fooi", "foo::bar", "foo::bar(int)", "gnu_v2", None],
+            [0x1010, "W?a$ni", "a", "int __near a", "watcom", None, ["data", "int32_t"]],
+        ],
+        "preferences": {"cfront": "gnu_v2"},
+    })
+    bv.store_metadata(adapter.STATE_KEY, record)
+    assert adapter.has_state(bv)
+    # A command of this version leaves those names alone and keeps them in the record it writes.
+    summary = adapter.demangle_symbols(bv, Options())
+    assert summary.renamed == 1
+    assert _by_raw(bv)["bar__3fooi"].short_name == "foo::bar"
+    entries, preferences = adapter.load_state(bv)
+    assert {entry.raw_name for entry in entries} == {"bar__3fooi", "W?a$ni", "foo__Fi"}
+    assert preferences == {}
+    reverted = adapter.revert(bv)
+    assert (reverted.restored, reverted.changed_since, reverted.types_removed) == (3, 0, 1)
+    assert all(sym.short_name == sym.raw_name for sym in bv.get_symbols())
+    assert bv.get_data_var_at(0x1010) is None
+    assert not adapter.has_state(bv)

@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from legacy_demangler.core.model import BORLAND, CODEWARRIOR, DELPHI, GNU_V2, SCHEMES, WATCOM
+from legacy_demangler.core.model import BORLAND, CODEWARRIOR, DELPHI, SCHEMES
 from legacy_demangler.core.options import (
     AUTO,
     GROUP,
@@ -16,7 +16,6 @@ from legacy_demangler.core.options import (
     KEY_AUTOMATIC,
     KEY_AUTOMATIC_PARAMETERS,
     KEY_BORLAND_STYLE,
-    KEY_CFRONT_PREFERENCE,
     KEY_GUESS_PROTOTYPES,
     KEY_LEADING_UNDERSCORE,
     KEY_MW_EXTENSIONS,
@@ -30,7 +29,7 @@ from legacy_demangler.core.options import (
 
 def test_setting_definitions_are_well_formed():
     keys = [key for key, _ in SETTINGS]
-    assert len(keys) == len(set(keys)) == 14
+    assert len(keys) == len(set(keys)) == 11
     for key, properties in SETTINGS:
         assert key.startswith(GROUP + ".")
         assert {"title", "type", "description"} <= set(properties)
@@ -50,7 +49,6 @@ def test_defaults():
     options = Options()
     assert options.schemes == SCHEMES
     assert options.borland_style == AUTO
-    assert options.cfront_preference == CODEWARRIOR
     assert options.add_comments is False
     assert options.automatic is True and options.automatic_parameters is True
     assert options.apply_types is True
@@ -61,20 +59,22 @@ def test_defaults():
 
 def test_normalization():
     options = Options(
-        schemes=(GNU_V2, WATCOM, GNU_V2, "msvc"), borland_style="x", cfront_preference="y", leading_underscore="z"
+        schemes=(DELPHI, "gnu_v2", CODEWARRIOR, "watcom", DELPHI, "msvc"), borland_style="x", leading_underscore="z"
     )
-    assert options.schemes == (WATCOM, GNU_V2)
+    assert options.schemes == (CODEWARRIOR, DELPHI)
     assert options.borland_style == AUTO
-    assert options.cfront_preference == CODEWARRIOR
     assert options.leading_underscore == AUTO
 
 
 def test_from_values():
     values = {
         SCHEME_KEYS[BORLAND]: False,
-        SCHEME_KEYS[GNU_V2]: "yes",  # not a bool: default kept
+        SCHEME_KEYS[CODEWARRIOR]: "yes",  # not a bool: default kept
         KEY_BORLAND_STYLE: DELPHI,
-        KEY_CFRONT_PREFERENCE: 3,  # not a str: default kept
+        # Keys of settings that the first release had are ignored.
+        "legacy_demangler.enableGnuV2": False,
+        "legacy_demangler.enableWatcom": False,
+        "legacy_demangler.cfrontPreference": "gnu_v2",
         KEY_ADD_COMMENTS: True,
         KEY_AUTOMATIC: False,
         KEY_AUTOMATIC_PARAMETERS: False,
@@ -87,32 +87,40 @@ def test_from_values():
     assert not options.apply_types and options.mw_extensions and options.guess_prototypes
     assert Options.from_values({KEY_GUESS_PROTOTYPES: "on"}).guess_prototypes is False
     assert options.leading_underscore == STRIP
-    assert BORLAND not in options.schemes and GNU_V2 in options.schemes
+    assert options.schemes == (CODEWARRIOR, DELPHI)
     assert options.borland_style == DELPHI
-    assert options.cfront_preference == CODEWARRIOR
     assert options.add_comments and not options.automatic and not options.automatic_parameters
-    base = Options(schemes=(WATCOM,))
-    assert Options.from_values({}, base).schemes == (WATCOM,)
+    base = Options(schemes=(CODEWARRIOR,))
+    assert Options.from_values({}, base).schemes == (CODEWARRIOR,)
 
 
 def test_preferences():
-    assert Options().static_preferences() == {"cfront": CODEWARRIOR}
-    assert Options(borland_style=BORLAND).static_preferences() == {"cfront": CODEWARRIOR, "borland": BORLAND}
-    voted = {"cfront": GNU_V2, "borland": DELPHI}
+    assert Options().static_preferences() == {}
+    assert Options(borland_style=BORLAND).static_preferences() == {"borland": BORLAND}
+    voted = {"borland": DELPHI}
     assert Options().effective_preferences(voted) == voted
-    assert Options(borland_style=BORLAND).effective_preferences(voted) == {"cfront": GNU_V2, "borland": BORLAND}
-    assert Options(cfront_preference=GNU_V2).effective_preferences({}) == {"cfront": GNU_V2}
+    assert Options(borland_style=BORLAND).effective_preferences(voted) == {"borland": BORLAND}
+    assert Options().effective_preferences({}) == {}
+    # A preference recorded by the first release for its CodeWarrior / GNU v2 choice has no effect.
+    assert Options().effective_preferences({"cfront": "gnu_v2", "borland": DELPHI}) == {"borland": DELPHI}
 
 
 def test_descriptions_explain_scope_and_interactions():
     descriptions = {key: properties["description"] for key, properties in SETTINGS}
-    assert "Open with Options" in descriptions[SCHEME_KEYS[GNU_V2]]
+    assert "Open with Options" in descriptions[SCHEME_KEYS[CODEWARRIOR]]
     assert "Delphi" in descriptions[SCHEME_KEYS[BORLAND]] and "C++" in descriptions[SCHEME_KEYS[DELPHI]]
     assert "Revert Demangled Names cannot restore" in descriptions[KEY_AUTOMATIC]
     assert "Demangle All Symbols" in descriptions[KEY_AUTOMATIC]
     titles = {key: properties["title"] for key, properties in SETTINGS}
-    assert titles[KEY_CFRONT_PREFERENCE] == "Fallback for Names Valid in Both CodeWarrior and GNU v2"
-    assert "cfront" not in titles[KEY_CFRONT_PREFERENCE]
+    assert titles[KEY_LEADING_UNDERSCORE] == "Leading Underscore of CodeWarrior Names"
+
+
+def test_settings_of_the_removed_schemes_are_gone():
+    keys = {key for key, _ in SETTINGS}
+    for key in ("legacy_demangler.enableWatcom", "legacy_demangler.enableGnuV2", "legacy_demangler.cfrontPreference"):
+        assert key not in keys
+    text = json.dumps([properties for _, properties in SETTINGS])
+    assert "Watcom" not in text and "GNU v2" not in text and "g++" not in text
 
 
 @pytest.mark.parametrize(

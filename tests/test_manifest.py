@@ -64,13 +64,17 @@ def test_type_api_and_platforms(manifest):
 
 
 def test_descriptions(manifest):
-    assert manifest["description"] == "Demangles Borland, Delphi, Watcom, CodeWarrior and GNU v2 C++ symbol names"
-    assert 0 < len(manifest["description"]) <= 80
-    # The Extension Manager shows the long description: usage, settings and the
-    # difference between automatic demangling and the commands.
+    assert manifest["description"] == "Demangles Borland, Delphi and CodeWarrior names"
+    assert 0 < len(manifest["description"]) <= 50
+    # The Extension Manager shows the long description instead of the README
+    # (whose relative links would not work there): features, usage, settings.
     long = manifest["longdescription"]
     assert 500 < len(long) < 8000
     for text in (
+        "## Features",
+        "## Usage",
+        "## Settings",
+        "## Limitations",
         "Automatic demangling",
         "Demangle All Symbols",
         "Demangle Symbol Here",
@@ -82,13 +86,14 @@ def test_descriptions(manifest):
         "hidden result argument",
     ):
         assert text in long, text
+    assert "](" not in long  # no links, relative or otherwise
 
 
 def test_version(manifest):
     from legacy_demangler import __version__
 
     version = manifest["version"]
-    assert version == "1.0.0" == __version__
+    assert version == "1.0.1" == __version__
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version)
     assert len(version) <= 16
 
@@ -116,15 +121,29 @@ def test_root_files_exist():
 def test_gitignore_entries():
     with open(os.path.join(ROOT, ".gitignore"), encoding="utf-8") as handle:
         entries = set(handle.read().split())
-    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/"} <= entries
+    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage", "htmlcov/"} <= entries
 
 
 def test_pytest_configuration():
     with open(os.path.join(ROOT, "pyproject.toml"), encoding="utf-8") as handle:
         text = handle.read()
+    assert text.splitlines()[0] == (
+        "# Legacy Demangler is a Binary Ninja plugin, not an installable Python distribution."
+    )
     assert "[tool.pytest.ini_options]" in text
     assert 'testpaths = ["tests"]' in text
     assert 'addopts = "--import-mode=importlib -q"' in text
+    # CI's "Core coverage (at least 90%)" step only enforces something with fail_under.
+    for line in (
+        "[tool.coverage.run]",
+        'source = ["legacy_demangler"]',
+        "branch = true",
+        "[tool.coverage.report]",
+        'include = ["legacy_demangler/core/*"]',
+        "fail_under = 90",
+        "show_missing = true",
+    ):
+        assert line in text, line
 
 
 def test_manifest_encoding():
@@ -134,3 +153,52 @@ def test_manifest_encoding():
     assert b"\r" not in raw
     assert raw.endswith(b"}\n")
     assert raw.decode("utf-8") == json.dumps(json.loads(raw), indent=2, ensure_ascii=False) + "\n"
+
+
+def _readme():
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
+        return handle.read()
+
+
+def test_readme_sections():
+    readme = _readme()
+    for heading in ("## Installation", "## Usage", "## Settings", "## Limitations", "## Prior art", "## Development",
+                    "## License"):
+        assert heading in readme, heading
+
+
+def test_readme_lists_every_command_with_its_menu_path():
+    from legacy_demangler import plugin
+
+    readme = _readme()
+    for _, name, _, _, _ in plugin.command_table():
+        title = name.split("\\")[-1]
+        assert f"Plugins > Legacy Demangler > {title}" in readme, title
+
+
+def test_readme_lists_every_setting_key_and_title():
+    from legacy_demangler.core.options import SETTINGS
+
+    readme = _readme()
+    for key, properties in SETTINGS:
+        assert f"`{key}`" in readme, key
+        assert properties["title"] in readme, properties["title"]
+
+
+def test_readme_credits_the_prior_art():
+    readme = _readme()
+    for name in ("cplus-dem", "Open Watcom", "cwdemangle", "Luke Street", "Agner Fog", "ghidra-borland-demangler"):
+        assert name in readme, name
+    assert "not affiliated with or endorsed by" in readme
+    for variable in ("LEGACY_DEMANGLER_PERF", "BN_PYTHON_DIR"):
+        assert variable in readme, variable
+
+
+def test_readme_documents_the_removed_schemes():
+    readme = _readme()
+    limitations = readme[readme.index("## Limitations") : readme.index("## Prior art")]
+    assert "Watcom C++ and GNU g++ 2.x" in limitations and "not demangled" in limitations
+    from legacy_demangler.core.options import SETTINGS
+
+    for _, properties in SETTINGS:
+        assert "Watcom" not in properties["title"] and "GNU" not in properties["title"]

@@ -16,13 +16,7 @@ from legacy_demangler.core.detector import (
     family_of,
     preferred_schemes,
 )
-from legacy_demangler.core.model import BORLAND, CODEWARRIOR, DELPHI, GNU_V2, SCHEMES, WATCOM
-
-
-@pytest.mark.parametrize("mangled, expected, basename, short", ld_vectors.WATCOM, ids=[v[0][:50] for v in ld_vectors.WATCOM])
-def test_watcom_vectors_are_detected(mangled, expected, basename, short):
-    assert detect_scheme(mangled) == WATCOM
-    assert demangle(mangled) == expected
+from legacy_demangler.core.model import BORLAND, CODEWARRIOR, DELPHI, RETIRED_SCHEMES, SCHEMES
 
 
 @pytest.mark.parametrize("mangled, expected, short", ld_vectors.CODEWARRIOR, ids=[v[0][:50] for v in ld_vectors.CODEWARRIOR])
@@ -31,35 +25,18 @@ def test_codewarrior_vectors_are_detected(mangled, expected, short):
     assert demangle(mangled) == expected
 
 
-@pytest.mark.parametrize("mangled, expected, short", ld_vectors.GNU_V2, ids=[v[0][:50] for v in ld_vectors.GNU_V2])
-def test_gnu_v2_vectors_are_detected(mangled, expected, short):
-    found = candidates(mangled)
-    schemes = [result.scheme for result in found]
-    assert GNU_V2 in schemes
-    assert set(schemes) <= {GNU_V2, CODEWARRIOR}
-    assert detect_scheme(mangled, prefer={"cfront": GNU_V2}) == GNU_V2
-    assert demangle(mangled, GNU_V2) == expected
-    # Without a preference only names that CodeWarrior also accepts go to CodeWarrior.
-    assert detect_scheme(mangled) == schemes[0]
-
-
 @pytest.mark.parametrize(
     "mangled, scheme",
     [
-        ("@ExampleFunction$qpiiit14boolt5p4bool", BORLAND),
-        ("@xalloc@$bctr$qrx6stringui", BORLAND),
-        ("@Class1@gamma", BORLAND),
+        ("@Mix$qpcsst14Flagt5p4Flag", BORLAND),
+        ("@buffer@$bctr$qrx6stringui", BORLAND),
+        ("@Shape2@delta", BORLAND),
         ("@Forms@Application", BORLAND),
         ("@System@@LStrAsg$qqrpvpxv", DELPHI),
         ("@Classes@TList@Add$qqrpv", DELPHI),
-        ("W?a$ni", WATCOM),
-        ("__imp_W?a$ni", WATCOM),
         ("__dt__6CActorFv", CODEWARRIOR),
+        ("bar__3fooFi", CODEWARRIOR),
         ("@GUARD@GetAnmPlayPolicy__Q24nw4r3g3dFQ34nw4r3g3d9AnmPolicy@policyTable", CODEWARRIOR),
-        ("bar__3fooi", GNU_V2),
-        ("_$_3foo", GNU_V2),
-        ("_vt$foo", GNU_V2),
-        ("_3foo$bar", GNU_V2),
     ],
 )
 def test_scheme_examples(mangled, scheme):
@@ -105,6 +82,38 @@ def test_plain_names_are_not_detected(name):
     assert candidates(name) == []
 
 
+#: Watcom C++ and GNU g++ 2.x names, which this version no longer demangles (see the README).
+RETIRED_NAMES = [
+    "W?a$ni",
+    "W?foo$:Bar$n(ii)v",
+    "__imp_W?a$ni",
+    "bar__3fooi",
+    "__3fooi",
+    "_$_3foo",
+    "_vt$foo",
+    "_3foo$bar",
+    "foo__H1Zi_X01_v",
+    "_GLOBAL_$I$foo__Fi",
+    "__thunk_4_foo__3Bar",
+]
+
+
+@pytest.mark.parametrize("name", RETIRED_NAMES)
+def test_names_of_the_removed_schemes_are_not_claimed(name):
+    assert candidates(name) == []
+    assert candidates(name, strip_underscore=True) == []
+    assert detect_scheme(name) is None
+
+
+@pytest.mark.parametrize("scheme", RETIRED_SCHEMES)
+def test_removed_schemes_cannot_be_requested(scheme):
+    assert scheme not in SCHEMES
+    with pytest.raises(ValueError):
+        candidates("foo__Fi", [scheme])
+    with pytest.raises(ValueError):
+        family_of(scheme)
+
+
 @pytest.mark.parametrize("prefix", FOREIGN_PREFIXES)
 def test_foreign_prefixes_are_never_claimed(prefix):
     assert candidates(prefix + "3foo__Fi") == []
@@ -117,13 +126,15 @@ def test_non_string_input():
 
 def test_candidates_order_and_filter():
     name = "foo__Fi"
-    assert [result.scheme for result in candidates(name)] == [CODEWARRIOR, GNU_V2]
-    assert [result.scheme for result in candidates(name, [GNU_V2])] == [GNU_V2]
+    assert [result.scheme for result in candidates(name)] == [CODEWARRIOR]
+    assert [result.scheme for result in candidates(name, [CODEWARRIOR])] == [CODEWARRIOR]
+    assert candidates(name, [BORLAND, DELPHI]) == []
     assert candidates(name, []) == []
     assert [result.scheme for result in candidates("@Classes@TList@Add$qqrpv")] == [DELPHI, BORLAND]
-    assert [result.scheme for result in candidates("@xmsg@raise$qv")] == [BORLAND, DELPHI]
-    assert [result.scheme for result in candidates("@xmsg@raise$qv", [DELPHI])] == [DELPHI]
-    assert [result.scheme for result in candidates("@xmsg@raise$qv", [BORLAND])] == [BORLAND]
+    assert [result.scheme for result in candidates("@note@raise$qv")] == [BORLAND, DELPHI]
+    assert [result.scheme for result in candidates("@note@raise$qv", [DELPHI])] == [DELPHI]
+    assert [result.scheme for result in candidates("@note@raise$qv", [BORLAND])] == [BORLAND]
+    assert candidates("@note@raise$qv", [CODEWARRIOR]) == []
 
 
 def test_unknown_schemes_are_rejected():
@@ -136,45 +147,32 @@ def test_unknown_schemes_are_rejected():
 
 
 def test_families():
-    assert family_of(WATCOM) == "watcom"
+    assert family_of(CODEWARRIOR) == "codewarrior"
     assert family_of(BORLAND) == family_of(DELPHI) == "borland"
-    assert family_of(CODEWARRIOR) == family_of(GNU_V2) == "cfront"
     assert sorted(scheme for members in detector.FAMILIES.values() for scheme in members) == sorted(SCHEMES)
 
 
 def test_choose_honours_preferences():
-    found = candidates("get__2T1")
-    assert choose(found).scheme == CODEWARRIOR
-    assert choose(found).full == "T1::get"
-    assert choose(found, {"cfront": GNU_V2}).full == "T1::get(void)"
-    assert choose(found, {"borland": DELPHI}).scheme == CODEWARRIOR
+    found = candidates("@note@raise$qv")
+    assert choose(found).scheme == BORLAND
+    assert choose(found).full == "note::raise()"
+    assert choose(found, {"borland": DELPHI}).full == "note.raise(); cdecl"
+    assert choose(candidates("get__2T1"), {"borland": DELPHI}).scheme == CODEWARRIOR
     assert choose([]) is None
-    assert demangle_any("get__2T1", prefer={"cfront": GNU_V2}).full == "T1::get(void)"
-    assert demangle_any("@xmsg@raise$qv", prefer={"borland": DELPHI}).full == "xmsg.raise(); cdecl"
+    assert demangle_any("@note@raise$qv", prefer={"borland": DELPHI}).full == "note.raise(); cdecl"
+    assert demangle("@note@raise$qv", DELPHI) == "note.raise(); cdecl"
 
 
 def test_preferred_schemes_votes():
-    gnu_only = [candidates(name) for name in ("bar__3fooi", "_$_3foo", "__3fooi", "get__2T1")]
-    assert preferred_schemes(gnu_only) == {"cfront": GNU_V2}
-    # Names valid in both schemes do not vote...
-    ambiguous = [candidates(name) for name in ("foo__Fi", "get__Fv")]
-    assert preferred_schemes(ambiguous) == {}
-    # ...but CodeWarrior's own forms (an F after the class, const methods, __ct/__dt and
-    # literal template arguments) are no longer accepted by the GNU v2 grammar, so they do.
-    cw_only = [
-        candidates(name)
-        for name in (
-            "__dt__6CActorFv",
-            "GetSfxHandle__6CActorCFv",
-            "__vt__40TObjOwnerDerivedFromIObj<12CStringTable>",
-            "destroy<PUi>__4rstlFPUiPUi",
-        )
-    ]
-    assert all([result.scheme for result in found] == [CODEWARRIOR] for found in cw_only)
-    assert preferred_schemes(ambiguous + cw_only) == {"cfront": CODEWARRIOR}
+    # CodeWarrior names have nothing to choose between, so they never vote...
+    codewarrior = [candidates(name) for name in ("__dt__6CActorFv", "GetSfxHandle__6CActorCFv", "foo__Fi", "get__2T1")]
+    assert all([result.scheme for result in found] == [CODEWARRIOR] for found in codewarrior)
+    assert preferred_schemes(codewarrior) == {}
+    # ...while Borland names choose between C++ signatures and Delphi paths.
     delphi = [candidates(name) for name in ("@Classes@TList@Add$qqrpv", "@System@@LStrAsg$qqrpvpxv", "@Forms@Application")]
     assert preferred_schemes(delphi) == {"borland": DELPHI}
-    assert preferred_schemes([[], candidates("W?a$ni")]) == {}
+    assert preferred_schemes(codewarrior + delphi) == {"borland": DELPHI}
+    assert preferred_schemes([[], candidates("foo__Fi")]) == {}
 
 
 def test_preference_ties_follow_family_order():
@@ -182,8 +180,8 @@ def test_preference_ties_follow_family_order():
 
 
 def test_detection_implies_the_scheme_accepts_the_name():
-    names = [v[0] for v in ld_vectors.GNU_V2[:40]] + [v[0] for v in ld_vectors.CODEWARRIOR] + [v[0] for v in ld_vectors.WATCOM]
-    names += ["@ExampleFunction$qpiiit14boolt5p4bool", "@System@@LStrAsg$qqrpvpxv"]
+    names = [v[0] for v in ld_vectors.CODEWARRIOR]
+    names += ["@Mix$qpcsst14Flagt5p4Flag", "@System@@LStrAsg$qqrpvpxv", "bar__3fooCFi"]
     for name in names:
         scheme = detect_scheme(name)
         assert scheme is not None
@@ -202,30 +200,20 @@ def test_detection_implies_the_scheme_accepts_the_name():
         ("__dt__3FooFv", ["Foo::~Foo()"]),
         ("__vt__3Foo", ["Foo::__vtable"]),
         ("__opi__3FooFv", ["Foo::operator int()"]),
-        ("__ls__FR7ostreamPCc", ["operator<<(ostream&, const char*)", "operator<<(ostream &, char const *)"]),
-        ("__thunk_4_foo__3Bar", ["virtual function thunk (delta:-4) for Bar::foo(void)"]),
-        ("_GLOBAL_$I$foo__Fv", ["global constructors keyed to foo(void)"]),
-        ("__3Foo", ["Foo::Foo(void)"]),
-        ("_$_3Foo", ["Foo::~Foo(void)"]),
-        ("_vt$3Foo", ["Foo virtual table"]),
+        ("__ls__FR7ostreamPCc", ["operator<<(ostream&, const char*)"]),
         ("__sinit_foo_cpp", ["static initializer for foo.cpp"]),
         # Prefixed names lose their underscore.
         ("___ct__3FooFv", ["Foo::Foo()"]),
         ("___vt__3Foo", ["Foo::__vtable"]),
-        ("___ls__FR7ostreamPCc", ["operator<<(ostream&, const char*)", "operator<<(ostream &, char const *)"]),
-        ("___thunk_4_foo__3Bar", ["virtual function thunk (delta:-4) for Bar::foo(void)"]),
-        ("__GLOBAL_$I$foo__Fv", ["global constructors keyed to foo(void)"]),
-        ("___3Foo", ["Foo::Foo(void)"]),
-        ("__$_3Foo", ["Foo::~Foo(void)"]),
-        ("__vt$3Foo", ["Foo virtual table"]),
+        ("___ls__FR7ostreamPCc", ["operator<<(ostream&, const char*)"]),
         ("___sinit_foo_cpp", ["static initializer for foo.cpp"]),
-        ("_bar__3fooi", ["foo::bar(int)"]),
-        ("_foo__Fv", ["foo()", "foo(void)"]),
-        ("_foo__H1Zi_X01_v", ["void foo<int>(int)"]),
+        ("_bar__3fooFi", ["foo::bar(int)"]),
+        ("_foo__Fv", ["foo()"]),
+        ("_foo<i>__Fi_v", ["void foo<int>(int)"]),
         # Both forms ordinary and the stripped one would start with "_": as written.
-        ("__foo__Fv", ["__foo()", "__foo(void)"]),
-        ("__foo__3Bari", ["Bar::__foo(int)"]),
-        # Neither a prefixed nor an unprefixed name: only "Foo::Bar::_vt(void)" parses.
+        ("__foo__Fv", ["__foo()"]),
+        ("__foo__3BarFi", ["Bar::__foo(int)"]),
+        # Neither a prefixed nor an unprefixed name.
         ("__vt__Q2_3Foo3Bar", []),
     ],
 )
@@ -236,8 +224,7 @@ def test_leading_underscore_forms(mangled, expected):
 
 
 def test_leading_underscore_is_only_tried_when_asked():
-    assert [r.full for r in candidates("_bar__3fooi")] == ["foo::_bar(int)"]
-    assert [r.full for r in candidates("_GLOBAL_$I$foo__Fv")] == ["global constructors keyed to foo(void)"]
+    assert [r.full for r in candidates("_bar__3fooFi")] == ["foo::_bar(int)"]
     assert candidates("___ct__3FooFv") == []
     assert candidates("_", strip_underscore=True) == []
     assert candidates("__", strip_underscore=True) == []
@@ -249,14 +236,14 @@ def test_is_special_form():
     def first(name):
         return candidates(name)[0]
 
-    for name in ("__ct__3FooFv", "__dt__3FooFv", "__vt__3Foo", "__ls__FR7ostreamPCc", "_vt$3Foo", "__3Foo",
-                 "_$_3Foo", "__opi__3FooFv", "__ct__Q23Foo3BarFv", "__ct__6Bar<i>Fv"):
+    for name in ("__ct__3FooFv", "__dt__3FooFv", "__vt__3Foo", "__ls__FR7ostreamPCc", "__opi__3FooFv",
+                 "__ct__Q23Foo3BarFv", "__ct__6Bar<i>Fv", "__sinit_foo_cpp"):
         assert is_special_form(first(name)), name
-    for name in ("bar__3fooi", "foo__Fv", "_foo__Fv", "get__2T1", "Bar__3Foo", "W?a$ni"):
+    for name in ("bar__3fooFi", "foo__Fv", "_foo__Fv", "get__2T1", "Bar__3Foo", "@Forms@Application"):
         assert not is_special_form(first(name)), name
     from legacy_demangler.core.model import Demangled
 
-    assert not is_special_form(Demangled(GNU_V2, "x", "", ""))  # no name at all
+    assert not is_special_form(Demangled(CODEWARRIOR, "x", "", ""))  # no name at all
 
 
 def test_automatic_plausibility():
@@ -265,12 +252,9 @@ def test_automatic_plausibility():
     def plausible(name, scheme):
         return [plausible_for_automatic(r) for r in candidates(name) if r.scheme == scheme] == [True]
 
-    # GNU v2 template function instances: no "__F", no class, but unmistakable.
-    assert plausible("foo__H1Zi_X01_v", GNU_V2)
-    assert plausible("foo__H1Zt3Baz1Zi_X01_v", GNU_V2)
-    assert plausible("foo__H1Zi_i_v", GNU_V2)
-    assert plausible("bar__3fooi", GNU_V2) and plausible("get__2T1", CODEWARRIOR)
-    assert plausible("W?a$ni", WATCOM) and plausible("@Forms@Application", DELPHI)
+    assert plausible("bar__3fooFi", CODEWARRIOR) and plausible("get__2T1", CODEWARRIOR)
+    assert plausible("foo<i>__Fi_v", CODEWARRIOR) and plausible("__ct__3FooFv", CODEWARRIOR)
+    assert plausible("@Forms@Application", DELPHI) and plausible("@note@raise$qv", BORLAND)
     for name in ("tmp__l", "xyz__1a", "x__1y"):
         assert not any(plausible_for_automatic(r) for r in candidates(name)), name
 
@@ -279,7 +263,37 @@ def test_vote_tally_collects_proven_classes():
     from legacy_demangler.core.detector import VoteTally
 
     tally = VoteTally()
-    for name in ("@System@Classes@TList@$bctr$qqrv", "@@Forms@TForm@3", "@System@Sysutils@IntToStr$qqri", "bar__3fooi"):
+    for name in ("@System@Classes@TList@$bctr$qqrv", "@@Forms@TForm@3", "@System@Sysutils@IntToStr$qqri", "bar__3fooFi"):
         tally.add(candidates(name))
     tally.add([])
     assert tally.classes == {"System::Classes::TList", "Forms::TForm"}
+
+
+# ------------------------------------------------------- names no rendering can write
+
+#: 71 characters whose Borland rendering would pass the 65,536-character output cap.
+AMPLIFIED = "@f$q" + "pqpqpqpqpqpqit1t1t1$vt1t1t1$vt1t1t1$vt1t1t1$vt1t1t1$vt1t1t1$v" + "t1" * 3
+
+
+def test_names_too_long_to_render_are_not_claimed():
+    assert len(AMPLIFIED) == 71
+    assert candidates(AMPLIFIED) == []
+    assert candidates(AMPLIFIED, strip_underscore=True) == []
+    assert demangle_any(AMPLIFIED) is None
+    assert detect_scheme(AMPLIFIED) is None
+    assert demangle(AMPLIFIED) is None
+
+
+def test_rendering_errors_never_escape_candidates(monkeypatch):
+    from legacy_demangler.core.errors import LimitExceeded
+
+    def too_long(*args):
+        raise LimitExceeded("demangled name is too long")
+
+    # All or nothing: when one rendering fails, the name gets neither.
+    monkeypatch.setattr(detector, "render_delphi", too_long)
+    assert candidates("@Classes@TList@Add$qqrpv") == []
+    assert candidates("@Classes@TList@Add$qqrpv", (BORLAND,))[0].scheme == BORLAND
+    monkeypatch.setattr(detector, "render_borland", too_long)
+    assert candidates("@Classes@TList@Add$qqrpv", (BORLAND,)) == []
+    assert candidates("bar__3fooFi")[0].full == "foo::bar(int)"

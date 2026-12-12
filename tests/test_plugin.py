@@ -8,7 +8,7 @@ import json
 import pytest
 
 from legacy_demangler import bn_adapter as adapter
-from legacy_demangler.core.model import BORLAND, CODEWARRIOR, DELPHI, GNU_V2, WATCOM
+from legacy_demangler.core.model import BORLAND, CODEWARRIOR, DELPHI
 from legacy_demangler.core.options import KEY_AUTOMATIC, SCHEME_KEYS, SETTINGS, Options
 
 MENU = "Legacy Demangler\\"
@@ -73,7 +73,7 @@ def test_automatic_demangler_follows_the_setting_without_restart(bn, plugin):
     plugin._register_demangler()
     # Registered anyway: it reads the setting while demangling.
     assert len(bn.Demangler._registered_demanglers) == 1
-    assert bn.demangle_any("bar__3fooi") is None
+    assert bn.demangle_any("bar__3fooFi") is None
 
 
 def test_no_schemes_means_nothing_is_demangled(bn, plugin):
@@ -81,7 +81,7 @@ def test_no_schemes_means_nothing_is_demangled(bn, plugin):
     for key in SCHEME_KEYS.values():
         bn.Settings().set_bool(key, False)
     plugin._register_demangler()
-    assert bn.demangle_any("bar__3fooi") is None
+    assert bn.demangle_any("bar__3fooFi") is None
 
 
 def test_missing_demangler_interface_is_logged(bn, plugin, monkeypatch):
@@ -133,13 +133,13 @@ def test_root_entry_point_registers(bn):
 
 def test_demangle_symbols_command(bn, plugin):
     plugin.register()
-    bv = _view(bn, ["bar__3fooi", "foo__Fi", "main"])
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi", "main"])
     _action(bn, "Demangle All Symbols")["action"](bv)
     assert len(bn.BackgroundTaskThread.started) == 1
     assert bn.BackgroundTaskThread.started[0].finished
     text = bn.message_boxes[-1]["text"]
-    assert text.startswith("Renamed 2 symbols (2 GNU v2).")
-    assert "Names valid in both CodeWarrior and GNU v2 are written as GNU v2" in text
+    assert text.startswith("Renamed 2 symbols (2 CodeWarrior).")
+    assert "written as" not in text  # CodeWarrior names have only one rendering
     assert text.endswith("Use Undo or Revert Demangled Names to restore the previous names.")
     assert adapter.has_state(bv)
     assert not adapter.session_lock(bv).locked()
@@ -150,14 +150,14 @@ def test_demangle_symbols_command_without_matches(bn, plugin):
     bv = _view(bn, ["main"])
     _action(bn, "Demangle All Symbols")["action"](bv)
     assert bn.message_boxes[-1]["text"] == (
-        "Examined 1 symbol; none has a Borland, Delphi, Watcom, CodeWarrior or GNU v2 mangled name in an enabled scheme."
+        "Examined 1 symbol; none has a Borland, Delphi or CodeWarrior mangled name in an enabled scheme."
     )
 
 
 def test_demangle_symbols_command_explains_automatic_names(bn, plugin):
     plugin.register()
     bv = _view(bn, [])
-    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1000, "foo::bar(int)", "foo::bar(int)", "bar__3fooi"))
+    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1000, "foo::bar(int)", "foo::bar(int)", "bar__3fooFi"))
     _action(bn, "Demangle All Symbols")["action"](bv)
     assert bn.message_boxes[-1]["text"] == (
         "Examined 1 symbol; 1 mangled name is already demangled this way, so nothing was renamed."
@@ -166,7 +166,7 @@ def test_demangle_symbols_command_explains_automatic_names(bn, plugin):
 
 def test_demangle_symbols_command_cancelled(bn, plugin):
     plugin.register()
-    bv = _view(bn, ["bar__3fooi"])
+    bv = _view(bn, ["bar__3fooFi"])
     bn.BackgroundTaskThread.cancel_after_polls = 0
     _action(bn, "Demangle All Symbols")["action"](bv)
     assert bn.log.find("info", "Demangle All Symbols cancelled; no names were changed")
@@ -177,7 +177,7 @@ def test_demangle_symbols_command_cancelled(bn, plugin):
 
 def test_busy_file_is_refused(bn, plugin):
     plugin.register()
-    bv = _view(bn, ["bar__3fooi"])
+    bv = _view(bn, ["bar__3fooFi"])
     lock = adapter.session_lock(bv)
     lock.acquire()
     try:
@@ -191,46 +191,46 @@ def test_busy_file_is_refused(bn, plugin):
 
 def test_demangle_symbol_here_command(bn, plugin):
     plugin.register()
-    bv = _view(bn, ["main", "bar__3fooi"])
+    bv = _view(bn, ["main", "bar__3fooFi"])
     entry = _action(bn, "Demangle Symbol Here")
     assert entry["is_valid"](bv, 0x1000) is False
     assert entry["is_valid"](bv, 0x1010) is True
     assert entry["is_valid"](None, 0x1010) is False  # never raises
     entry["action"](bv, 0x1010)
-    assert bn.log.find("info", "0x1010: foo::bar(int) [GNU v2]")
+    assert bn.log.find("info", "0x1010: foo::bar(int) [CodeWarrior]")
     entry["action"](bv, 0x1000)
     assert bn.message_boxes[-1]["text"] == "No symbol with a legacy mangled name is defined at or referenced from 0x1000."
     # Asking again explains why nothing happens.
     entry["action"](bv, 0x1010)
     assert bn.message_boxes[-1]["text"] == (
-        "Nothing to rename at 0x1010: bar__3fooi was skipped because it is already demangled this way."
+        "Nothing to rename at 0x1010: bar__3fooFi was skipped because it is already demangled this way."
     )
 
 
 def test_demangle_symbol_here_from_a_call(bn, plugin):
     plugin.register()
-    bv = _view(bn, ["main", "bar__3fooi", "_$_3foo"])
-    bv.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1020, "my_dtor", "my_dtor", "_$_3foo"))
+    bv = _view(bn, ["main", "bar__3fooFi", "__dt__3fooFv"])
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1020, "my_dtor", "my_dtor", "__dt__3fooFv"))
     bv.add_code_ref(0x1004, 0x1010)
     bv.add_code_ref(0x1004, 0x1020)
     entry = _action(bn, "Demangle Symbol Here")
     assert entry["is_valid"](bv, 0x1004) is True
     entry["action"](bv, 0x1004)
-    assert bn.log.find("info", "0x1010: foo::bar(int) [GNU v2]")
-    assert bn.log.find("info", "0x1004: skipped _$_3foo because it was named by the user")
+    assert bn.log.find("info", "0x1010: foo::bar(int) [CodeWarrior]")
+    assert bn.log.find("info", "0x1004: skipped __dt__3fooFv because it was named by the user")
 
 
 def test_look_up_name_command(bn, plugin):
     plugin.register()
     bv = _view(bn, [])
     entry = _action(bn, "Look Up Mangled Name...")
-    bn.queue_answers("get_text_line_input", "  W?a$ni  ")
+    bn.queue_answers("get_text_line_input", "  @note@raise$qv  ")
     entry["action"](bv)
     assert bn.interaction_calls[-1] == ("get_text_line_input", ("Mangled name:", "Legacy Demangler: Look Up Mangled Name"))
     report = bn.reports[-1]
     assert report["title"] == "Look Up Mangled Name"
     assert report["view"] is bv  # opened for the view
-    assert "int __near a" in report["plaintext"]
+    assert "note::raise()" in report["plaintext"]
     assert "(chosen by default)" in report["plaintext"]
     # Dismissed or empty prompts do nothing.
     count = len(bn.reports)
@@ -268,14 +268,14 @@ def test_look_up_name_here(bn, plugin):
     entry["action"](bv, 0x1010)
     plain = bn.reports[-1]["plaintext"]
     assert plain.startswith("Input: get__2T1")
-    assert "CodeWarrior (chosen by default): T1::get" in plain and "GNU v2: T1::get(void)" in plain
+    assert plain.splitlines()[1:] == ["CodeWarrior (chosen by default): T1::get"]
     entry["action"](bv, 0x1000)
     assert "No symbol with a legacy mangled name" in bn.message_boxes[-1]["text"]
 
 
 def test_preview_command(bn, plugin):
     plugin.register()
-    bv = _view(bn, ["bar__3fooi", "main"])
+    bv = _view(bn, ["bar__3fooFi", "main"])
     _action(bn, "List Mangled Symbols (Preview)")["action"](bv)
     report = bn.reports[-1]
     assert report["title"] == "Legacy Demangler: Mangled Symbols"
@@ -288,7 +288,7 @@ def test_preview_command(bn, plugin):
 
 def test_preview_command_cancelled(bn, plugin):
     plugin.register()
-    bv = _view(bn, ["bar__3fooi"])
+    bv = _view(bn, ["bar__3fooFi"])
     bn.BackgroundTaskThread.cancel_after_polls = 0
     _action(bn, "List Mangled Symbols (Preview)")["action"](bv)
     assert bn.log.find("info", "List Mangled Symbols (Preview) cancelled; nothing was changed.")
@@ -297,7 +297,7 @@ def test_preview_command_cancelled(bn, plugin):
 
 def test_revert_command(bn, plugin):
     plugin.register()
-    bv = _view(bn, ["bar__3fooi", "foo__Fi"])
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi"])
     revert = _action(bn, "Revert Demangled Names")
     assert revert["is_valid"](bv) is False
     _action(bn, "Demangle All Symbols")["action"](bv)
@@ -310,9 +310,10 @@ def test_revert_command(bn, plugin):
 
 def test_revert_command_reports_types(bn, plugin):
     plugin.register()
-    bv = _view(bn, ["foo__H1Zi_X01_v"])  # a template function: its name encodes the return type
+    bv = _view(bn, ["foo<i>__Fi_v"])  # a template function: its name encodes the return type
     bv.add_function(0x1000)
-    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.DataSymbol, 0x1100, "W?a$ni"))
+    # An import table entry of a template function gets a pointer to its prototype.
+    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, 0x1100, "qux<i>__Fi_v@IAT", "qux<i>__Fi_v@IAT", "qux<i>__Fi_v"))
     _action(bn, "Demangle All Symbols")["action"](bv)
     assert "Applied 2 types." in bn.message_boxes[-1]["text"]
     _action(bn, "Revert Demangled Names")["action"](bv)
@@ -324,7 +325,7 @@ def test_revert_command_reports_types(bn, plugin):
 
 def test_unexpected_errors_are_reported(bn, plugin, monkeypatch):
     plugin.register()
-    bv = _view(bn, ["bar__3fooi"])
+    bv = _view(bn, ["bar__3fooFi"])
 
     def boom(*args, **kwargs):
         raise RuntimeError("boom")
@@ -338,7 +339,7 @@ def test_unexpected_errors_are_reported(bn, plugin, monkeypatch):
 
 def test_background_errors_are_reported(bn, plugin, monkeypatch):
     plugin.register()
-    bv = _view(bn, ["bar__3fooi"])
+    bv = _view(bn, ["bar__3fooFi"])
 
     def boom(*args, **kwargs):
         raise RuntimeError("worker failed")
@@ -378,21 +379,25 @@ def test_summary_with_everything(plugin):
         types=4,
         replaced_automatic=1,
         skipped_user=1,
-        by_scheme={DELPHI: 3, GNU_V2: 1, WATCOM: 1},
-        preferences={"borland": DELPHI, "cfront": GNU_V2},
+        by_scheme={DELPHI: 3, CODEWARRIOR: 2},
+        preferences={"borland": DELPHI},
     )
     text = plugin._summary_text(summary, Options())
-    assert text.startswith("Renamed 5 symbols (3 Delphi, 1 GNU v2, 1 Watcom C++).")
+    assert text.startswith("Renamed 5 symbols (2 CodeWarrior, 3 Delphi).")
     assert "1 name from automatic demangling was made consistent with the rest of the binary." in text
     assert "Applied 4 types. Added 3 comments. 2 names already matched." in text
     assert "Skipped 1 mangled name named by the user." in text
     assert "Borland-mangled names are written as Delphi paths (chosen from this binary's names)." in text
     styled = plugin._summary_text(
-        _summary(examined=1, renamed=1, by_scheme={BORLAND: 1}, preferences={"borland": BORLAND, "cfront": CODEWARRIOR}),
+        _summary(examined=1, renamed=1, by_scheme={BORLAND: 1}, preferences={"borland": BORLAND}),
         Options(borland_style=BORLAND),
     )
     assert "written as C++ signatures (chosen by the Borland Name Style setting)." in styled
-    assert "CodeWarrior and GNU v2" not in styled
+    # A preference recorded by the first release for the removed GNU v2 scheme is never mentioned.
+    legacy = plugin._summary_text(
+        _summary(examined=1, renamed=1, by_scheme={CODEWARRIOR: 1}, preferences={"cfront": "gnu_v2"}), Options()
+    )
+    assert "GNU" not in legacy and "written as" not in legacy
 
 
 # ------------------------------------------------- annotations, background work
@@ -410,7 +415,7 @@ def test_demangle_all_reports_annotations_of_automatic_names(bn, plugin):
     plugin.register()
     bn.Settings().set_bool("legacy_demangler.addComments", True)
     bv = _view(bn, [])
-    _automatic(bn, bv, 0x1000, "foo__H1Zi_X01_v")
+    _automatic(bn, bv, 0x1000, "foo<i>__Fi_v")
     bv.add_function(0x1000)
     _action(bn, "Demangle All Symbols")["action"](bv)
     assert bn.message_boxes[-1]["text"] == (
@@ -427,11 +432,11 @@ def test_demangle_symbol_here_runs_in_the_background_and_reports_annotations(bn,
     plugin.register()
     bn.Settings().set_bool("legacy_demangler.addComments", True)
     bv = _view(bn, [])
-    _automatic(bn, bv, 0x1000, "foo__H1Zi_X01_v")
+    _automatic(bn, bv, 0x1000, "foo<i>__Fi_v")
     entry = _action(bn, "Demangle Symbol Here")
     entry["action"](bv, 0x1000)
     assert bn.BackgroundTaskThread.started and bn.BackgroundTaskThread.started[-1].finished
-    assert bn.log.find("info", "0x1000: void foo<int>(int) [GNU v2] (already named; comment or type added)")
+    assert bn.log.find("info", "0x1000: void foo<int>(int) [CodeWarrior] (already named; comment or type added)")
     assert not adapter.session_lock(bv).locked()
     # Busy while another operation holds the file.
     lock = adapter.session_lock(bv)
@@ -445,7 +450,7 @@ def test_demangle_symbol_here_runs_in_the_background_and_reports_annotations(bn,
 
 def test_demangle_symbol_here_cancelled(bn, plugin):
     plugin.register()
-    bv = _view(bn, ["bar__3fooi"])
+    bv = _view(bn, ["bar__3fooFi"])
     bn.BackgroundTaskThread.cancel_after_polls = 0
     _action(bn, "Demangle Symbol Here")["action"](bv, 0x1000)
     assert bn.log.find("info", "Demangle Symbol Here cancelled; nothing was changed.")
@@ -454,14 +459,14 @@ def test_demangle_symbol_here_cancelled(bn, plugin):
 
 def test_look_up_uses_the_whole_binary_and_does_not_lock_the_file(bn, plugin):
     plugin.register()
-    bv = _view(bn, ["bar__3fooi", "get__2T1"])  # bar__3fooi is GNU-only
+    bv = _view(bn, ["@System@@LStrAsg$qqrpvpxv", "@Forms@Application"])  # a Delphi linker procedure
     lock = adapter.session_lock(bv)
     lock.acquire()  # e.g. Demangle All Symbols still running: a lookup changes nothing
     try:
         _action(bn, "Look Up Mangled Name Here")["action"](bv, 0x1010)
     finally:
         lock.release()
-    assert "GNU v2 (chosen for this binary): T1::get(void)" in bn.reports[-1]["plaintext"]
+    assert "Delphi (chosen for this binary): Forms.Application" in bn.reports[-1]["plaintext"]
 
 
 # ------------------------------------------------------------- root entry point
@@ -519,3 +524,64 @@ def test_root_file_loaded_as_a_lone_module_does_nothing(bn):
     spec, module = _load_root("__init__", submodules=False)
     spec.loader.exec_module(module)
     assert bn.PluginCommand.names() == []
+
+
+# ------------------------------------------------------------- revert, settings
+
+
+def test_revert_runs_in_the_background(bn, plugin):
+    plugin.register()
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi"])
+    _action(bn, "Demangle All Symbols")["action"](bv)
+    started = len(bn.BackgroundTaskThread.started)
+    _action(bn, "Revert Demangled Names")["action"](bv)
+    assert len(bn.BackgroundTaskThread.started) == started + 1
+    task = bn.BackgroundTaskThread.started[-1]
+    assert task.finished and task.can_cancel
+    assert "Legacy Demangler: restoring names (0/2)" in task.progress_history
+    assert bn.message_boxes[-1]["text"] == "Restored 2 original names."
+    assert all(sym.auto for sym in bv.get_symbols())
+    assert not adapter.session_lock(bv).locked()
+
+
+def test_revert_cancelled(bn, plugin):
+    plugin.register()
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi"])
+    _action(bn, "Demangle All Symbols")["action"](bv)
+    names = {sym.raw_name: sym.short_name for sym in bv.get_symbols()}
+    record = bv.metadata_store[adapter.STATE_KEY]
+    messages = len(bn.message_boxes)
+    bn.BackgroundTaskThread.cancel_after_polls = 0
+    _action(bn, "Revert Demangled Names")["action"](bv)
+    assert bn.log.find("info", "Revert Demangled Names cancelled; nothing was changed.")
+    assert len(bn.message_boxes) == messages
+    assert {sym.raw_name: sym.short_name for sym in bv.get_symbols()} == names
+    assert bv.metadata_store[adapter.STATE_KEY] == record
+    assert not adapter.session_lock(bv).locked()
+
+
+def test_revert_refuses_a_busy_file(bn, plugin):
+    plugin.register()
+    bv = _view(bn, ["bar__3fooFi"])
+    _action(bn, "Demangle All Symbols")["action"](bv)
+    lock = adapter.session_lock(bv)
+    lock.acquire()
+    try:
+        _action(bn, "Revert Demangled Names")["action"](bv)
+    finally:
+        lock.release()
+    assert "still running" in bn.message_boxes[-1]["text"]
+    assert adapter.has_state(bv)
+
+
+def test_settings_that_already_exist_are_not_reported(bn, plugin, monkeypatch):
+    settings = bn.Settings()
+    settings.register_group("legacy_demangler", "Legacy Demangler")
+    key, properties = SETTINGS[0]
+    assert settings.register_setting(key, json.dumps(properties))  # e.g. a second copy of the plugin
+    broken = ("legacy_demangler.broken", {"title": "Broken", "type": "nonsense", "description": "x"})
+    monkeypatch.setattr(plugin, "SETTINGS", tuple(SETTINGS) + (broken,))
+    plugin.register()
+    warnings = bn.log.find("warn", "could not register setting")
+    assert warnings == ["could not register setting legacy_demangler.broken"]
+    assert set(bn.Settings.schema) == {key for key, _ in SETTINGS}

@@ -1,71 +1,83 @@
 """Borland C++ / C++Builder demangler.
 
-Mangled names come from Agner Fog, "Calling conventions for different C++
-compilers and operating systems" (section 8.2), the compiler comparison
-table of Wikipedia's "Name mangling" article (Borland C++ v3.1 column) and
-the export list of a Borland C++ 4.x runtime library (symbol list published
-with https://github.com/earthsiege2/ghidra-borland-demangler).  There is no
-public reference demangler for this scheme, so the expected strings are this
-plugin's rendering of the documented encoding.
+Every mangled name in this file was written for these tests: it encodes a
+declaration made up here, following the encoding described in Agner Fog's
+"Calling conventions for different C++ compilers and operating systems"
+(section 8.2).  None is copied from another collection of names.  There is
+no public reference demangler for this scheme, so the expected strings are
+this plugin's rendering of the documented encoding.
 """
 
 from __future__ import annotations
 
+import os
+import time
+
 import pytest
 
+import legacy_demangler.core.borland as borland
+from legacy_demangler.core import detector
 from legacy_demangler.core.borland import (
     demangle_borland,
     is_borland_candidate,
     parse_borland,
     parse_borland_symbol,
+    render_borland,
 )
+from legacy_demangler.core.declarator import Named, render
 from legacy_demangler.core.errors import LimitExceeded, ParseError
 from legacy_demangler.core.model import BORLAND, KIND_DATA, KIND_FUNCTION, KIND_SPECIAL
+from legacy_demangler.core.reader import Budget
 
-DOCUMENTED = [
-    # Agner Fog, section 8.2.
-    ("@ExampleFunction$qpiiit14boolt5p4bool", "ExampleFunction(int *, int, int, int *, bool, bool, bool *)", "ExampleFunction"),
+#: Wall-clock bounds are opt-in (``LEGACY_DEMANGLER_PERF=1``); the default gate only catches algorithmic blowups.
+PERF = os.environ.get("LEGACY_DEMANGLER_PERF") == "1"
+GATE_SECONDS = 30.0
+
+#: The forms section 8.2 of Agner Fog's manual describes: free functions, ``t<n>``
+#: repeats, template members and data.
+ENCODING_EXAMPLES = [
+    ("@Mix$qpcsst14Flagt5p4Flag", "Mix(char *, short, short, char *, Flag, Flag, Flag *)", "Mix"),
     (
-        "@@%TemplateClass$tf%@MemberFunction$qp18%TemplateClass$tf%",
-        "TemplateClass<float>::MemberFunction(TemplateClass<float> *)",
-        "TemplateClass<float>::MemberFunction",
+        "@@%Holder$tf%@Store$qp11%Holder$tf%",
+        "Holder<float>::Store(Holder<float> *)",
+        "Holder<float>::Store",
     ),
-    ("@Class1@gamma", "Class1::gamma", "Class1::gamma"),
-    # Wikipedia, "Name mangling", Borland C++ v3.1.
-    ("@h$qi", "h(int)", "h"),
-    ("@h$qizc", "h(int, signed char)", "h"),
-    ("@h$qv", "h()", "h"),
+    ("@Shape2@delta", "Shape2::delta", "Shape2::delta"),
+    ("@k$qi", "k(int)", "k"),
+    ("@k$qizc", "k(int, signed char)", "k"),
+    ("@k$qv", "k()", "k"),
 ]
 
-RUNTIME = [
-    ("@conbuf@$bctr$qv", "conbuf::conbuf()"),
-    ("@conbuf@overflow$qi", "conbuf::overflow(int)"),
-    ("@xalloc@$bctr$qrx6stringui", "xalloc::xalloc(const string &, unsigned int)"),
-    ("@xmsg@$bdtr$qv", "xmsg::~xmsg()"),
-    ("@xmsg@$basg$qrx4xmsg", "xmsg::operator=(const xmsg &)"),
+#: Names in the style of a C++ class library: constructors, operators, references and repeats.
+LIBRARY_STYLE = [
+    ("@panel@$bctr$qv", "panel::panel()"),
+    ("@panel@resize$qi", "panel::resize(int)"),
+    ("@buffer@$bctr$qrx6stringui", "buffer::buffer(const string &, unsigned int)"),
+    ("@note@$bdtr$qv", "note::~note()"),
+    ("@note@$basg$qrx4note", "note::operator=(const note &)"),
     (
-        "@_ThrowException$qpvt1t1t1uiuiuipuc",
-        "_ThrowException(void *, void *, void *, void *, unsigned int, unsigned int, unsigned int, unsigned char *)",
+        "@_Signal$qpvt1t1t1uiuiuipuc",
+        "_Signal(void *, void *, void *, void *, unsigned int, unsigned int, unsigned int, unsigned char *)",
     ),
-    ("@_ReThrowException$quipuc", "_ReThrowException(unsigned int, unsigned char *)"),
-    ("@typeinfo@$beql$xqrx8typeinfo", "typeinfo::operator==(const typeinfo &) const"),
-    ("@typeinfo@name$xqv", "typeinfo::name() const"),
-    ("@__DynamicCast$qpvt1t1t1i", "__DynamicCast(void *, void *, void *, void *, int)"),
-    ("@ws$qr7istream", "ws(istream &)"),
-    ("@filebuf@open$qpxcii", "filebuf::open(const char *, int, int)"),
-    ("@filebuf@seekoff$ql12ios@seek_diri", "filebuf::seekoff(long, ios::seek_dir, int)"),
-    ("@istream@$brsh$qpqr3ios$r3ios", "istream::operator>>(ios & (*)(ios &))"),
-    ("@istream@$brsh$qr4bool", "istream::operator>>(bool &)"),
-    ("@istream@$brsh$qrg", "istream::operator>>(long double &)"),
-    ("@istream@$brsh$qrzc", "istream::operator>>(signed char &)"),
-    ("@istream@$brsh$qrus", "istream::operator>>(unsigned short &)"),
-    ("@ostream@$blsh$qul", "ostream::operator<<(unsigned long)"),
-    ("@strstreambuf@$bctr$qpql$pvpqpv$v", "strstreambuf::strstreambuf(void * (*)(long), void (*)(void *))"),
-    ("@strstreambuf@$bctr$qpcit1", "strstreambuf::strstreambuf(char *, int, char *)"),
-    ("@streambuf@setg$qpct1t1", "streambuf::setg(char *, char *, char *)"),
-    ("@stdiobuf@$bctr$qp4FILE", "stdiobuf::stdiobuf(FILE *)"),
-    ("@$blsh$qr7ostreamr3bcd", "operator<<(ostream &, bcd &)"),
-    ("@ios@setf$qll", "ios::setf(long, long)"),
+    ("@_Resignal$quipuc", "_Resignal(unsigned int, unsigned char *)"),
+    ("@typedesc@$beql$xqrx8typedesc", "typedesc::operator==(const typedesc &) const"),
+    ("@typedesc@name$xqv", "typedesc::name() const"),
+    ("@__Convert$qpvt1t1t1i", "__Convert(void *, void *, void *, void *, int)"),
+    ("@skip$qr6reader", "skip(reader &)"),
+    ("@diskbuf@open$qpxcii", "diskbuf::open(const char *, int, int)"),
+    ("@diskbuf@seek$ql13stream@origini", "diskbuf::seek(long, stream::origin, int)"),
+    ("@reader@$brsh$qpqr4base$r4base", "reader::operator>>(base & (*)(base &))"),
+    ("@reader@$brsh$qr4bool", "reader::operator>>(bool &)"),
+    ("@reader@$brsh$qrg", "reader::operator>>(long double &)"),
+    ("@reader@$brsh$qrzc", "reader::operator>>(signed char &)"),
+    ("@reader@$brsh$qrus", "reader::operator>>(unsigned short &)"),
+    ("@writer@$blsh$qul", "writer::operator<<(unsigned long)"),
+    ("@membuf@$bctr$qpql$pvpqpv$v", "membuf::membuf(void * (*)(long), void (*)(void *))"),
+    ("@membuf@$bctr$qpcit1", "membuf::membuf(char *, int, char *)"),
+    ("@basebuf@setrange$qpct1t1", "basebuf::setrange(char *, char *, char *)"),
+    ("@handlebuf@$bctr$qp6Handle", "handlebuf::handlebuf(Handle *)"),
+    ("@$blsh$qr6writerr5money", "operator<<(writer &, money &)"),
+    ("@base@setflags$qll", "base::setflags(long, long)"),
 ]
 
 CONSTRUCTED = [
@@ -128,8 +140,8 @@ CONSTRUCTED = [
 ]
 
 
-@pytest.mark.parametrize("mangled, expected, short", DOCUMENTED, ids=[v[0] for v in DOCUMENTED])
-def test_documented_examples(mangled, expected, short):
+@pytest.mark.parametrize("mangled, expected, short", ENCODING_EXAMPLES, ids=[v[0] for v in ENCODING_EXAMPLES])
+def test_encoding_examples(mangled, expected, short):
     result = parse_borland(mangled)
     assert result.full == expected
     assert result.name == short
@@ -137,8 +149,8 @@ def test_documented_examples(mangled, expected, short):
     assert demangle_borland(mangled) == expected
 
 
-@pytest.mark.parametrize("mangled, expected", RUNTIME, ids=[v[0] for v in RUNTIME])
-def test_runtime_library_symbols(mangled, expected):
+@pytest.mark.parametrize("mangled, expected", LIBRARY_STYLE, ids=[v[0] for v in LIBRARY_STYLE])
+def test_library_style_names(mangled, expected):
     assert parse_borland(mangled).full == expected
 
 
@@ -172,7 +184,7 @@ def test_kinds_and_structure():
 
 
 def test_components():
-    assert parse_borland("@filebuf@seekoff$ql12ios@seek_diri").components == ("filebuf", "seekoff")
+    assert parse_borland("@diskbuf@seek$ql13stream@origini").components == ("diskbuf", "seek")
     assert parse_borland("@%Set$tc$iuc$0$iuc$255%@$bctr$qqrv").components == ("Set<char, 0, 255>", "Set")
 
 
@@ -358,7 +370,7 @@ def test_parameters_text():
     result = parse_borland("@Classes@TList@Add$qqrpv")
     assert result.parameters == "(void *)"
     assert result.name == "Classes::TList::Add"
-    assert parse_borland("@typeinfo@name$xqv").parameters == "() const"
+    assert parse_borland("@typedesc@name$xqv").parameters == "() const"
     assert parse_borland("@Forms@Application").parameters == ""
 
 
@@ -370,14 +382,14 @@ def test_signatures():
     assert sig.parameters == (Pointer(Named("void")),)
     assert sig.convention == CC_FASTCALL
     assert sig.member is None  # a class-qualified function may be static
-    assert parse_borland("@h$qv").signature.parameters == ()
-    assert parse_borland("@h$qv").signature.member is False
-    assert parse_borland("@h$qv").signature.convention == CC_CDECL
+    assert parse_borland("@k$qv").signature.parameters == ()
+    assert parse_borland("@k$qv").signature.member is False
+    assert parse_borland("@k$qv").signature.convention == CC_CDECL
     assert parse_borland("@Foo@bar$qqsi").signature.convention == CC_STDCALL
     assert parse_borland("@Foo@bar$qqmi").signature.convention == CC_MSFASTCALL
-    ctor = parse_borland("@xalloc@$bctr$qrx6stringui").signature
-    assert ctor.member is True and ctor.owner == "xalloc"
-    const = parse_borland("@typeinfo@name$xqv").signature
+    ctor = parse_borland("@buffer@$bctr$qrx6stringui").signature
+    assert ctor.member is True and ctor.owner == "buffer"
+    const = parse_borland("@typedesc@name$xqv").signature
     assert const.member is True and const.this_cv == "const"
     assert parse_borland("@Foo@$bnew$qui").signature.member is False
     assert parse_borland("@Foo@$oi$xqv").signature.member is True
@@ -394,12 +406,148 @@ def test_signatures():
         ("@$xt$i", "c++"),
         ("@std@%vector$ti%@clear$qv", "c++"),
         ("@_STL@foo$qqrv", "c++"),
-        ("@xmsg@raise$qv", "c++"),
+        ("@note@raise$qv", "c++"),
         ("@printf$qpxce", "c++"),
         ("@Classes@TList@Add$qqrpv", ""),
-        ("@h$qv", ""),
+        ("@k$qv", ""),
         ("@Forms@Application", ""),
     ],
 )
 def test_evidence(mangled, evidence):
     assert parse_borland(mangled).evidence == evidence
+
+
+# --------------------------------------------------------------- amplification
+
+
+def amplifying_parameter(depth: int) -> str:
+    """X(d): a function pointer whose parameter list holds X(d-1) four times (once, then ``t1`` three times).
+
+    Each level is ten characters longer than the one below, but its rendering
+    is about four times as long: ``t<n>`` repeats a parameter by reference.
+    """
+    text = "i"
+    for _ in range(depth):
+        text = "pq" + text + "t1" * 3 + "$v"
+    return text
+
+
+def amplified_name(depth: int) -> str:
+    return "@f$q" + amplifying_parameter(depth) + "t1" * 3
+
+
+def test_amplified_names_below_the_output_cap_still_render():
+    name = amplified_name(5)
+    assert len(name) == 61
+    result = parse_borland(name)
+    assert len(result.full) == 34121
+    assert result.full.startswith("f(void (*)(void (*)(") and result.full.endswith(")")
+    assert len(result.parameters) == len(result.full) - len("f")
+
+
+@pytest.mark.parametrize("depth", [6, 12, 20])
+def test_amplified_names_are_rejected_before_rendering(depth):
+    name = amplified_name(depth)
+    start = time.perf_counter()
+    with pytest.raises(LimitExceeded):
+        parse_borland(name)
+    with pytest.raises(LimitExceeded):
+        parse_borland_symbol(name)
+    assert demangle_borland(name) is None
+    assert detector.candidates(name) == []
+    elapsed = time.perf_counter() - start
+    assert elapsed < GATE_SECONDS
+    if PERF:
+        assert elapsed < 0.1
+
+
+def test_amplified_template_arguments_are_rejected_before_rendering():
+    template = "%A$tpq" + amplifying_parameter(10) + "t1t1t1$v%"
+    name = "@" + template + "@f$qv"
+    # Class names render their template arguments while the name is parsed.
+    as_class = f"@f$q{len(template)}{template}"
+    start = time.perf_counter()
+    with pytest.raises(LimitExceeded):
+        parse_borland(name)
+    with pytest.raises(LimitExceeded):
+        parse_borland(as_class)
+    assert detector.candidates(name) == [] and detector.candidates(as_class) == []
+    elapsed = time.perf_counter() - start
+    assert elapsed < GATE_SECONDS
+    if PERF:
+        assert elapsed < 0.1
+
+
+ALL_VECTORS = [entry[0] for entry in ENCODING_EXAMPLES + LIBRARY_STYLE + CONSTRUCTED] + [
+    "@%Bar$io$1%@baz",
+    "@%Bar$ic$65%@baz",
+    "@%Bar$ic$-1%@baz",
+    "@%Bar$ib$300%@baz",
+    "@%Bar$i5Color$2%@baz",
+    "@%Bar$ipqv$v$@foo$qv%@baz",
+    "@%Bar$ip3Foo$@Ns@obj$ii$4%@baz",
+    "@%Bar$ipqv$v$@%Tmpl$ti%@fn$qv%@baz",
+    "@Foo@bar$qqrpqqrpv$v",
+    "@Foo@bar$qM3Fooqqrv$v",
+    "@Foo@bar$qiqqrv$v",
+    "@$xt$p4TFoo",
+]
+
+
+@pytest.mark.parametrize("mangled", ALL_VECTORS)
+def test_length_bounds_never_exceed_the_rendering(mangled):
+    """The bounds that reject long names early are lower bounds of what render_borland writes."""
+    _, symbol = parse_borland_symbol(mangled)
+    parser = borland._Parser(Budget())
+    for parameter in symbol.parameters:
+        assert parser._min_length(parameter) <= len(render(parameter))
+    if symbol.rtti_type is not None:
+        assert parser._min_length(symbol.rtti_type) <= len(render(symbol.rtti_type))
+    assert parser._components_min_length(symbol.components) <= len(borland._symbol_name(symbol))
+    for component in symbol.components:
+        for argument in component.arguments:
+            assert parser._argument_min_length(argument) <= len(borland.cpp_argument(argument))
+    if symbol.function and symbol.parameters != (Named("void"),):
+        # Every parameter plus its separator, as parameters() counts them: "(a, b)" is 2 + a + 2 + b.
+        bound = sum(parser._min_length(parameter) + 2 for parameter in symbol.parameters)
+        assert bound <= len(parse_borland(mangled).parameters)
+
+
+def test_character_values_are_bounded_by_their_literal():
+    # 18 digits, but written as a 12-character literal.
+    name = "@%Bar$ic$999999999999999999%@baz"
+    result = parse_borland(name)
+    _, symbol = parse_borland_symbol(name)
+    (argument,) = symbol.components[0].arguments
+    assert borland._Parser(Budget())._argument_min_length(argument) <= len(borland.cpp_argument(argument))
+    assert result.full.startswith(r"Bar<'\x")
+
+
+def test_embedded_name_scan_is_charged_to_the_budget():
+    # Every '$t' restarts the parse of the embedded name: quadratic without charging the scan.
+    name = "@%A$ipv$@" + "a" * 8000 + "$x" + "$t" * 4000
+    start = time.perf_counter()
+    with pytest.raises(LimitExceeded):
+        parse_borland(name)
+    elapsed = time.perf_counter() - start
+    assert elapsed < GATE_SECONDS
+    if PERF:
+        assert elapsed < 0.2
+
+
+def test_rendering_errors_become_limit_exceeded(monkeypatch):
+    _, symbol = parse_borland_symbol("@k$qi")
+
+    def deep(*args):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(borland, "_render_borland", deep)
+    with pytest.raises(LimitExceeded):
+        render_borland("@k$qi", symbol)
+
+    def huge(*args):
+        raise MemoryError()
+
+    monkeypatch.setattr(borland, "_render_borland", huge)
+    with pytest.raises(LimitExceeded):
+        render_borland("@k$qi", symbol)

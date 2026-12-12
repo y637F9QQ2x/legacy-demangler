@@ -107,9 +107,14 @@ class Budget:
         self.depth -= 1
 
     def check(self, text: str) -> str:
-        """Return ``text`` unless it is longer than the output cap."""
+        """Return ``text`` unless it is longer than the output cap.
+
+        Building a long text costs work too, so every check also charges one
+        step per 256 characters: repeated large concatenations hit the step cap.
+        """
         if len(text) > self.max_output:
             raise LimitExceeded("demangled name is too long")
+        self.tick(len(text) // 256)
         return text
 
 

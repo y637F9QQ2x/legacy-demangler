@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Optional, Tuple
 
 from .declarator import Type
@@ -15,19 +16,17 @@ __all__ = [
     "CC_INTERRUPT",
     "CC_MSFASTCALL",
     "CC_STDCALL",
-    "CC_WATCALL",
     "EVIDENCE_CPP",
     "EVIDENCE_DELPHI",
     "CODEWARRIOR",
     "DELPHI",
-    "GNU_V2",
     "KIND_DATA",
     "KIND_FUNCTION",
     "KIND_SPECIAL",
     "CONVENTIONS",
+    "RETIRED_SCHEMES",
     "SCHEMES",
     "SCHEME_TITLES",
-    "WATCOM",
     "Demangled",
     "Signature",
     "split_qualified",
@@ -35,20 +34,22 @@ __all__ = [
 
 BORLAND = "borland"
 DELPHI = "delphi"
-WATCOM = "watcom"
 CODEWARRIOR = "codewarrior"
-GNU_V2 = "gnu_v2"
 
 #: All schemes, in the order the detector tries them.
-SCHEMES: Tuple[str, ...] = (WATCOM, CODEWARRIOR, BORLAND, DELPHI, GNU_V2)
+SCHEMES: Tuple[str, ...] = (CODEWARRIOR, BORLAND, DELPHI)
 
-SCHEME_TITLES = {
+#: Schemes that the first release also demangled (Watcom C++ and GNU g++ 2.x) and
+#: that were removed since (see the README's Limitations).  A record written
+#: by that version may name them; such records are still read, so the names
+#: those versions changed can be reverted.
+RETIRED_SCHEMES: Tuple[str, ...] = ("watcom", "gnu_v2")
+
+SCHEME_TITLES = MappingProxyType({
     BORLAND: "Borland C++",
     DELPHI: "Delphi",
-    WATCOM: "Watcom C++",
     CODEWARRIOR: "CodeWarrior",
-    GNU_V2: "GNU v2",
-}
+})
 
 KIND_FUNCTION = "function"
 KIND_DATA = "data"
@@ -62,8 +63,7 @@ CC_FASTCALL = "fastcall"  # Borland/Delphi register convention (EAX, EDX, ECX)
 CC_MSFASTCALL = "msfastcall"  # Microsoft __fastcall (ECX, EDX)
 CC_FORTRAN = "fortran"
 CC_INTERRUPT = "interrupt"
-CC_WATCALL = "watcall"  # Watcom's default register convention
-CONVENTIONS = (CC_CDECL, CC_STDCALL, CC_FASTCALL, CC_MSFASTCALL, CC_FORTRAN, CC_INTERRUPT, CC_WATCALL)
+CONVENTIONS = (CC_CDECL, CC_STDCALL, CC_FASTCALL, CC_MSFASTCALL, CC_FORTRAN, CC_INTERRUPT)
 
 #: Strong per-binary hints a Borland-mangled name gives (see :attr:`Demangled.evidence`).
 EVIDENCE_DELPHI = "delphi"

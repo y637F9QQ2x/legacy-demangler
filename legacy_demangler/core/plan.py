@@ -1,8 +1,9 @@
 """Demangle many names from one binary consistently.
 
-Names that two schemes accept (see :mod:`.detector`) are resolved with the
-scheme the binary's unambiguous names vote for, so a gcc 2.95 binary gets
-GNU v2 output throughout and a GameCube binary CodeWarrior output.
+Borland-mangled names, which can be written as C++ signatures or as Delphi
+paths (see :mod:`.detector`), are written the way the binary's names vote
+for, so a Delphi package gets Delphi paths throughout and a C++Builder
+program C++ signatures.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, Optiona
 
 from .delphi import with_known_classes
 from .detector import VoteTally, candidates, choose
-from .errors import Cancelled
+from .errors import Cancelled, ParseError
 from .model import Demangled
 from .options import Options
 
@@ -83,7 +84,12 @@ def _collect(
             if progress is not None:
                 progress(index, total)
         tally.add_name(name)
-        results = candidates_for(name, options)
+        try:
+            results = candidates_for(name, options)
+        except ParseError:
+            # Defence in depth: one name the demanglers cannot handle never
+            # stops the names of the rest of the binary.
+            results = []
         if results:
             tally.add(results)
             if keep:

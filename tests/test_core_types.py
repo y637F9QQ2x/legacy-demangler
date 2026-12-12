@@ -17,7 +17,7 @@ from legacy_demangler.core.declarator import (
     render,
 )
 from legacy_demangler.core.detector import VoteTally, candidates, plausible_for_automatic
-from legacy_demangler.core.model import BORLAND, CODEWARRIOR, DELPHI, GNU_V2, Demangled, Signature
+from legacy_demangler.core.model import BORLAND, CODEWARRIOR, DELPHI, Demangled, Signature
 from legacy_demangler.core.state import AppliedName, dumps, loads
 
 INT = Named("int")
@@ -76,13 +76,13 @@ def test_signature_defaults_and_equality():
     signature = Signature()
     assert signature.parameters == () and signature.member is False and signature.variable is None
     # The signature does not take part in comparisons of results.
-    a = Demangled("gnu_v2", "x", "x", "x", signature=Signature(parameters=(INT,)))
-    b = Demangled("gnu_v2", "x", "x", "x", signature=None)
+    a = Demangled(CODEWARRIOR, "x", "x", "x", signature=Signature(parameters=(INT,)))
+    b = Demangled(CODEWARRIOR, "x", "x", "x", signature=None)
     assert a == b
 
 
 def test_every_scheme_describes_its_types():
-    for name in ("bar__3fooi", "W?foo$n(i)v", "@Foo@bar$qi", "foo__3BarFi"):
+    for name in ("bar__3fooCFi", "foo<i>__Fi_v", "@Foo@bar$qi", "foo__3BarFi"):
         for result in candidates(name):
             assert result.signature is not None, (name, result.scheme)
             assert INT in result.signature.parameters
@@ -94,13 +94,11 @@ def test_every_scheme_describes_its_types():
 def test_vote_tally_grows_name_by_name():
     tally = VoteTally()
     assert tally.preferences() == {}
+    # CodeWarrior names have nothing to choose between: they never vote.
     tally.add(candidates("foo__Fi"))
-    assert tally.preferences() == {}
-    tally.add(candidates("bar__3fooi"))
-    assert tally.preferences() == {"cfront": GNU_V2}
     tally.add(candidates("GetSfxHandle__6CActorCFv"))
     tally.add(candidates("__dt__6CActorFv"))
-    assert tally.preferences()["cfront"] == CODEWARRIOR
+    assert tally.preferences() == {}
     tally.add([])
     tally.add(candidates("@System@@LStrAsg$qqrpvpxv"))
     assert tally.preferences()["borland"] == DELPHI
@@ -114,7 +112,7 @@ def test_cpp_evidence_needs_a_fifth_of_the_evidence():
     tally = VoteTally()
     for _ in range(5):
         tally.add(candidates("@System@@LStrAsg$qqrpvpxv"))
-    tally.add(candidates("@xmsg@raise$qv"))
+    tally.add(candidates("@note@raise$qv"))
     assert tally.preferences()["borland"] == DELPHI
     tally.add(candidates("@$xt$4TFoo"))
     assert tally.preferences()["borland"] == BORLAND
@@ -123,15 +121,14 @@ def test_cpp_evidence_needs_a_fifth_of_the_evidence():
 @pytest.mark.parametrize(
     "name, expected",
     [
-        ("bar__3fooi", True),
+        ("bar__3fooFi", True),
         ("get__2T1", True),
         ("foo__Fi", True),
-        ("_$_3foo", True),
-        ("_vt$foo", True),
-        ("__thunk_4__$_7ostream", True),
+        ("__ct__3FooFv", True),
+        ("__vt__3Foo", True),
+        ("@4@foo__3BarFv", True),
         ("xyz__1a", False),
         ("x__1y", False),
-        ("W?a$ni", True),
         ("@Foo@bar$qv", True),
     ],
 )
@@ -142,7 +139,7 @@ def test_plausible_for_automatic(name, expected):
 
 
 def test_single_component_cfront_names_need_a_function_marker():
-    result = Demangled(GNU_V2, "x__y", "x", "x")
+    result = Demangled(CODEWARRIOR, "x__y", "x", "x")
     assert plausible_for_automatic(result) is False
 
 
@@ -150,7 +147,7 @@ def test_single_component_cfront_names_need_a_function_marker():
 
 
 def test_applied_types_round_trip():
-    entry = AppliedName(0x1000, "bar__3fooi", "foo::bar", "foo::bar(int)", "gnu_v2", None, ("function", "void (int)"))
+    entry = AppliedName(0x1000, "bar__3fooCFi", "foo::bar", "foo::bar(int) const", "codewarrior", None, ("function", "void (int)"))
     text = dumps([entry])
     assert json.loads(text)["applied"][0][6] == ["function", "void (int)"]
     assert loads(text) == [entry]
@@ -161,24 +158,20 @@ def test_applied_types_round_trip():
     [["function"], ["code", "x"], ["data", ""], ["data", 5], "data", ["data", "x" * 70000]],
 )
 def test_malformed_applied_types_drop_the_entry(extra):
-    value = [0x1000, "a", "b", "c", "gnu_v2", None, extra]
-    text = json.dumps({"version": 1, "applied": [value, [0x2000, "a", "b", "c", "gnu_v2", None]]})
+    value = [0x1000, "a", "b", "c", "codewarrior", None, extra]
+    text = json.dumps({"version": 1, "applied": [value, [0x2000, "a", "b", "c", "codewarrior", None]]})
     assert [entry.address for entry in loads(text)] == [0x2000]
 
 
 @pytest.mark.parametrize(
     "name, scheme",
     [
-        ("@xmsg@$bctr$qv", BORLAND),
-        ("@xmsg@$bdtr$qv", BORLAND),
+        ("@note@$bctr$qv", BORLAND),
+        ("@note@$bdtr$qv", BORLAND),
         ("@System@TObject@$bctr$qqrv", DELPHI),
-        ("W?$CT:S$n()_", "watcom"),
-        ("W?$DT:S$n()_", "watcom"),
         ("__ct__6CStoneFv", CODEWARRIOR),
         ("__dt__6CActorFv", CODEWARRIOR),
-        ("__3fooi", GNU_V2),
-        ("_$_3foo", GNU_V2),
-        ("__Q23foo3bar", GNU_V2),
+        ("__ct__Q23foo3barFv", CODEWARRIOR),
     ],
 )
 def test_constructors_and_destructors_have_hidden_arguments(name, scheme):
@@ -188,5 +181,5 @@ def test_constructors_and_destructors_have_hidden_arguments(name, scheme):
 
 
 def test_ordinary_functions_have_no_hidden_arguments():
-    for name in ("bar__3fooi", "W?foo$:S$n.x(ua)i", "GetSfxHandle__6CActorCFv", "@Classes@TList@Add$qqrpv"):
+    for name in ("bar__3fooFi", "foo<i>__Fi_v", "GetSfxHandle__6CActorCFv", "@Classes@TList@Add$qqrpv"):
         assert all(not result.signature.hidden_arguments for result in candidates(name))

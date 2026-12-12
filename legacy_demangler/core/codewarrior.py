@@ -9,11 +9,13 @@ with ``__ct``/``__dt`` constructors and destructors, ``Q<n>`` qualified
 names, length-prefixed class names and template arguments written literally
 in angle brackets (``24single_ptr<10CModelData>``).
 
-The output reproduces the format of the public-domain (CC0) reference
-demangler ``cwdemangle`` (https://github.com/encounter/cwdemangle): ``()``
-instead of ``(void)``, and Metrowerks extension types (``1`` ``__int128``,
-``2`` ``__vec2x32float__``, the Gekko paired-single type) only when
-requested.  Beyond the reference it also decodes:
+This parser is a Python adaptation of ``cwdemangle`` by Luke Street
+(https://github.com/encounter/cwdemangle), which its author dedicated to the
+public domain under CC0-1.0; it is used under that dedication, with thanks.
+The output follows cwdemangle's format: ``()`` instead of ``(void)``, and
+Metrowerks extension types (``1`` ``__int128``, ``2`` ``__vec2x32float__``,
+the Gekko paired-single type) only when requested.  Beyond cwdemangle it
+also decodes:
 
 * this-adjusting thunks ``@<offset>@<name>`` and virtual-base thunks
   ``@<offset>@<vbase offset>@<name>``;
@@ -28,6 +30,7 @@ Names with an ``@`` anywhere else, and the GNU-only ``__thunk_<n>_`` and
 from __future__ import annotations
 
 import re
+from types import MappingProxyType
 from typing import List, Optional, Tuple
 
 from .declarator import Chain, Named, Type
@@ -39,7 +42,7 @@ __all__ = ["demangle_codewarrior", "is_codewarrior_candidate", "parse_codewarrio
 
 _USIZE_MAX = (1 << 64) - 1
 
-_BASIC = {
+_BASIC = MappingProxyType({
     "i": "int",
     "b": "bool",
     "c": "char",
@@ -51,12 +54,12 @@ _BASIC = {
     "w": "wchar_t",
     "v": "void",
     "e": "...",
-}
-_EXTENSIONS = {"1": "__int128", "2": "__vec2x32float__"}
-_EXTENSION_NUMBERS = {1: "__int128", 2: "__vec2x32float__"}
+})
+_EXTENSIONS = MappingProxyType({"1": "__int128", "2": "__vec2x32float__"})
+_EXTENSION_NUMBERS = MappingProxyType({1: "__int128", 2: "__vec2x32float__"})
 _SIGNED_INTEGERS = frozenset({"int", "short", "long", "long long", "__int128"})
 
-_SPECIAL = {
+_SPECIAL = MappingProxyType({
     "nw": "operator new",
     "nwa": "operator new[]",
     "dl": "operator delete",
@@ -100,7 +103,7 @@ _SPECIAL = {
     "cl": "operator()",
     "vc": "operator[]",
     "vt": "__vtable",
-}
+})
 _STATIC_OPERATORS = frozenset({"nw", "nwa", "dl", "dla"})
 
 _THUNK = re.compile(r"@(\d{1,9})@(?:(\d{1,9})@)?(?=[^@\d])")

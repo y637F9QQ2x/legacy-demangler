@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import time
+
 import pytest
 
+import legacy_demangler.core.delphi as delphi
 from legacy_demangler.core.borland import parse_borland_symbol
 from legacy_demangler.core.delphi import (
     delphi_type,
@@ -13,7 +17,7 @@ from legacy_demangler.core.delphi import (
     with_known_classes,
 )
 from legacy_demangler.core.declarator import Array, Function, MemberPointer, Named, Pointer
-from legacy_demangler.core.errors import ParseError
+from legacy_demangler.core.errors import LimitExceeded, ParseError
 from legacy_demangler.core.model import CC_FASTCALL, CC_STDCALL, DELPHI, KIND_DATA, KIND_FUNCTION, KIND_SPECIAL
 
 
@@ -219,7 +223,7 @@ def test_delphi_type_fallbacks():
         ("@Sysutils@IntToStr$qqri", True),
         ("@$xp$13Classes@TList", True),
         ("@$xt$13Classes@TList", False),
-        ("@xmsg@raise$qv", False),
+        ("@note@raise$qv", False),
         ("@Forms@Application", False),
         ("@TForm1@Button1Click$qqrp14System@TObject", False),
         ("@Classes@TList@Add$qpv", False),
@@ -308,3 +312,48 @@ def test_type_descriptors_of_pointers_keep_unit_and_pointer():
     assert parse_delphi("@$xt$pqqrv$v").full == "procedure type descriptor"
     assert parse_delphi("@$xt$ri").full == "var Integer type descriptor"
     assert parse_delphi("@$xt$a3$i").full == "array[0..2] of Integer type descriptor"
+
+
+# --------------------------------------------------------------- amplification
+
+PERF = os.environ.get("LEGACY_DEMANGLER_PERF") == "1"
+GATE_SECONDS = 30.0
+
+
+def _amplified(depth: int) -> str:
+    """A 10-character-per-level name whose rendering grows about four times per level (``t1`` back-references)."""
+    text = "i"
+    for _ in range(depth):
+        text = "pq" + text + "t1" * 3 + "$v"
+    return "@f$q" + text + "t1" * 3
+
+
+def test_amplified_names_below_the_output_cap_still_render():
+    result = parse_delphi(_amplified(5))
+    assert len(result.full) == 61424
+    assert result.full.startswith("f(procedure(procedure(") and result.full.endswith("; cdecl")
+
+
+@pytest.mark.parametrize("depth", [6, 12, 20])
+def test_amplified_names_are_rejected_before_rendering(depth):
+    name = _amplified(depth)
+    start = time.perf_counter()
+    with pytest.raises(LimitExceeded):
+        parse_delphi(name)
+    assert demangle_delphi(name) is None
+    elapsed = time.perf_counter() - start
+    assert elapsed < GATE_SECONDS
+    if PERF:
+        assert elapsed < 0.1
+
+
+def test_rendering_errors_become_limit_exceeded(monkeypatch):
+    _, symbol = parse_borland_symbol("@Classes@TList@Add$qqrpv")
+    for error in (RecursionError("maximum recursion depth exceeded"), MemoryError()):
+
+        def fail(*args, error=error):
+            raise error
+
+        monkeypatch.setattr(delphi, "_render_delphi", fail)
+        with pytest.raises(LimitExceeded):
+            delphi.render_delphi("@Classes@TList@Add$qqrpv", symbol)

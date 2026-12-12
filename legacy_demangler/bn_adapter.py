@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import collections
 import functools
+import hashlib
 import re
 import threading
 import time
@@ -29,10 +30,8 @@ from .core.model import (
     CC_FASTCALL,
     CC_MSFASTCALL,
     CC_STDCALL,
-    CC_WATCALL,
     BORLAND,
     DELPHI,
-    GNU_V2,
     KIND_DATA,
     SCHEMES,
     Demangled,
@@ -57,6 +56,7 @@ from .core.report import (
 __all__ = [
     "LOGGER_NAME",
     "STATE_KEY",
+    "UNREADABLE_STATE_KEY",
     "ApplySummary",
     "HereResult",
     "RevertSummary",
@@ -81,6 +81,8 @@ __all__ = [
 
 LOGGER_NAME = "Legacy Demangler"
 STATE_KEY = "legacy_demangler.state"
+#: Where an unreadable record is kept before a command replaces it.
+UNREADABLE_STATE_KEY = STATE_KEY + ".unreadable"
 DEMANGLER_NAME = "LegacyDemangler"
 #: Suffixes Binary Ninja appends to symbol names (import address table entries).
 NAME_SUFFIXES = ("", "@IAT")
@@ -89,12 +91,16 @@ MAX_SYMBOLS = 5_000_000
 #: Symbols renamed between cancellation checks and progress reports.
 APPLY_CHECK_INTERVAL = 512
 AUTOMATIC_CACHE_SIZE = 8192
+#: Largest result (characters of text) the automatic demangler's cache keeps; larger ones are recomputed.
+MAX_CACHED_RESULT = 2048
 #: Seconds the automatic demangler keeps the settings it read.
 OPTIONS_TTL = 2.0
 #: Open files whose automatic-demangling votes are kept.
 MAX_SESSIONS = 32
 #: Distinct names per file that vote in automatic mode.
 MAX_SESSION_NAMES = 2_000_000
+#: Largest array type built from a name (bytes); larger counts are not applied.
+MAX_ARRAY_BYTES = 16 * 1024 * 1024
 
 # Symbol classes (see _classify).
 RAW = "raw"  # auto-defined, never demangled
@@ -265,16 +271,21 @@ def automatic_name(result: Demangled, include_parameters: bool) -> List[str]:
     return components
 
 
+def _digest(text: str) -> bytes:
+    """A fixed-size stand-in for a name (the cache below keeps digests, not names of up to 64K characters)."""
+    return hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+
+
 @functools.lru_cache(maxsize=65536)
 def _automatic_names(raw: str, strip: bool, extensions: bool) -> frozenset:
-    """Every name the automatic demangler can have given ``raw`` with these parsing flags."""
-    names: Set[str] = set()
+    """Digests (see :func:`_digest`) of every name the automatic demangler can have given ``raw``."""
+    names: Set[bytes] = set()
     for result in candidates(raw, SCHEMES, strip_underscore=strip, extensions=extensions):
-        names.update((result.full, result.name))
+        names.update((_digest(result.full), _digest(result.name)))
         for parameters in (False, True):
             components = automatic_name(result, parameters)
             for separator in {result.separator, "::"}:
-                names.add(separator.join(components))
+                names.add(_digest(separator.join(components)))
     return frozenset(names)
 
 
@@ -296,7 +307,7 @@ def _automatic_suffix(sym: Any, options: Optional[Options] = None) -> Optional[s
             continue
         for suffix in reversed(NAME_SUFFIXES):
             for text in current:
-                if text.endswith(suffix) and text[: len(text) - len(suffix)] in names:
+                if text.endswith(suffix) and _digest(text[: len(text) - len(suffix)]) in names:
                     return suffix
     return None
 
@@ -426,7 +437,6 @@ _INTEGERS = {
 _SIZED_INTEGER = re.compile(r"(u?)int(\d{1,3})_t")
 _REGISTER_CONVENTIONS = {
     CC_FASTCALL: ("register", "borland", "borland_fastcall", "borlandfastcall", "delphi", "pascal_register"),
-    CC_WATCALL: ("watcall", "watcom", "__watcall"),
 }
 
 
@@ -469,7 +479,7 @@ class _TypeMapper:
         if name == "char":
             return bn.Type.char()
         if name == "wchar_t":
-            return bn.Type.wide_char(4 if self.scheme == GNU_V2 and not self.windows else 2)
+            return bn.Type.wide_char(2)  # Borland, Delphi and CodeWarrior: 16 bits
         if name in ("long", "unsigned long"):
             width = 8 if self.address_size == 8 and not self.windows else 4
             return bn.Type.int(width, name == "long")
@@ -514,9 +524,16 @@ class _TypeMapper:
             if parameter:
                 # An array parameter is a pointer to its first element.
                 return bn.Type.pointer(self.arch, self.type(type_.target))
-            if not type_.size:
-                raise _Unsupported("array of unknown size")
-            return bn.Type.array(self.type(type_.target), int(type_.size))
+            size = type_.size
+            if not (size.isascii() and size.isdigit()):
+                raise _Unsupported("array of unknown or invalid size")
+            count = int(size)
+            element = self.type(type_.target)
+            width = _safe(lambda: int(element.width), 0) or 1
+            # The count comes from the name: never hand Binary Ninja a huge or empty array.
+            if count <= 0 or count * width > MAX_ARRAY_BYTES:
+                raise _Unsupported("array is too large")
+            return bn.Type.array(element, count)
         if isinstance(type_, Function):
             return self.function(type_.parameters, type_.result, _NESTED_CONVENTIONS.get(type_.convention), None)
         assert isinstance(type_, MemberPointer)
@@ -553,8 +570,6 @@ class _TypeMapper:
     def convention(self, convention: Optional[str], parameters: Sequence[Type], count: int, variadic: bool) -> Any:
         if convention is None:
             return None
-        if convention == CC_WATCALL and count == 0 and not variadic:
-            return None  # no arguments: every convention agrees
         if not self.x86 or self.address_size != 4:
             if convention == CC_CDECL:
                 return None
@@ -661,7 +676,7 @@ def to_bn_type(result: Demangled, platform: Any, guess_prototypes: bool = False)
     ``platform``.
 
     A function whose name does not encode the return type (Borland, Delphi,
-    non-template GNU v2 and CodeWarrior functions) may return a string,
+    and most CodeWarrior functions) may return a string,
     interface or structure through a hidden argument, so it only gets a
     prototype with ``guess_prototypes`` (the return type is then left to
     analysis with confidence 0).
@@ -691,8 +706,27 @@ def to_bn_type(result: Demangled, platform: Any, guess_prototypes: bool = False)
         return mapper.function(signature.parameters, signature.result, signature.convention, this)
     except _Unsupported:
         return None
-    except Exception:
+    except Exception as exc:
+        # Most likely a changed Binary Ninja type API: say so once instead of
+        # silently applying no types at all.
+        _log_type_error(result, exc)
         return None
+
+
+_type_errors_logged: Set[type] = set()
+_type_errors_guard = threading.Lock()
+
+
+def _log_type_error(result: Demangled, exc: Exception) -> None:
+    """Log the first unexpected error of each exception class while building types."""
+    with _type_errors_guard:
+        if type(exc) in _type_errors_logged:
+            return
+        _type_errors_logged.add(type(exc))
+    try:
+        get_logger().log_warn(f"could not build a type for {result.mangled}: {type(exc).__name__}: {exc}")
+    except Exception:
+        pass
 
 
 def _type_text(type_: Any) -> str:
@@ -702,22 +736,63 @@ def _type_text(type_: Any) -> str:
 # ----------------------------------------------------------------------- state
 
 
-def load_state(bv: Any) -> Tuple[List[state_codec.AppliedName], Dict[str, str]]:
-    """``(renamed symbols, binary preferences)`` recorded in the view; empty if none."""
+def _read_state(
+    bv: Any,
+) -> Tuple[List[state_codec.AppliedName], Dict[str, str], Any, Optional[StateError]]:
+    """``(renamed symbols, binary preferences, stored value, error)``; the error is set for an unreadable record."""
     try:
         raw = bv.query_metadata(STATE_KEY)
     except Exception:
-        return [], {}
+        return [], {}, None, None
     try:
-        return state_codec.loads(raw), state_codec.load_preferences(raw)
+        entries, preferences = state_codec.load_record(raw)
     except StateError as exc:
-        get_logger(bv).log_warn(f"ignoring the stored record: {exc}")
-        return [], {}
+        return [], {}, raw, exc
+    return entries, preferences, raw, None
+
+
+def load_state(bv: Any) -> Tuple[List[state_codec.AppliedName], Dict[str, str]]:
+    """``(renamed symbols, binary preferences)`` recorded in the view; empty if none."""
+    entries, preferences, _, error = _read_state(bv)
+    if error is not None:
+        get_logger(bv).log_warn(f"ignoring the stored record: {error}")
+    return entries, preferences
+
+
+_MISSING = object()
+
+
+def _writable_state(bv: Any) -> Tuple[List[state_codec.AppliedName], Dict[str, str]]:
+    """:func:`load_state` for a command that changes the view and then saves a new record.
+
+    A record written by a newer version of the plugin is never replaced (the
+    command stops before changing anything).  Any other unreadable record is
+    kept under :data:`UNREADABLE_STATE_KEY` before the new record replaces it.
+    """
+    entries, preferences, raw, error = _read_state(bv)
+    if error is None:
+        return entries, preferences
+    if isinstance(error, state_codec.NewerStateError):
+        raise StateError("the stored record was written by a newer Legacy Demangler; update it to change this file")
+    logger = get_logger(bv)
+    logger.log_warn(f"ignoring the stored record: {error}")
+    if raw is not None and _safe(lambda: bv.query_metadata(UNREADABLE_STATE_KEY), _MISSING) is _MISSING:
+        bv.store_metadata(UNREADABLE_STATE_KEY, raw)
+        logger.log_warn(f"the unreadable record was kept as metadata {UNREADABLE_STATE_KEY!r}")
+    return [], {}
 
 
 def has_state(bv: Any) -> bool:
-    entries, _ = load_state(bv)
-    return bool(entries)
+    """True if the view holds a record with something to revert (parses the record once)."""
+    try:
+        raw = bv.query_metadata(STATE_KEY)
+    except Exception:
+        return False
+    try:
+        return bool(state_codec.loads(raw))
+    except StateError as exc:
+        get_logger(bv).log_warn(f"ignoring the stored record: {exc}")
+        return False
 
 
 def _save_state(bv: Any, entries: Sequence[state_codec.AppliedName], preferences: Mapping[str, str]) -> None:
@@ -861,12 +936,29 @@ class _Target:
     rename: bool = True
 
 
-def _plan(bv: Any, options: Options, progress: Optional[ProgressCallback], is_cancelled: Optional[CancelCallback]):
-    """``(symbols with their class, plan, recorded entries)`` for every symbol of ``bv``."""
-    entries, _ = load_state(bv)
+def _plan(
+    bv: Any,
+    options: Options,
+    progress: Optional[ProgressCallback],
+    is_cancelled: Optional[CancelCallback],
+    write: bool = False,
+):
+    """``(symbols with their class, plan, recorded entries)`` for every symbol of ``bv``.
+
+    ``write``: the caller changes the view and saves a new record afterwards
+    (see :func:`_writable_state`).
+    """
+    entries, _ = _writable_state(bv) if write else load_state(bv)
     recorded = _recorded(entries)
     classified = []
-    for sym in _symbols(bv):
+    symbols = _symbols(bv)
+    total = len(symbols)
+    for index, sym in enumerate(symbols):
+        if index % APPLY_CHECK_INTERVAL == 0:
+            if is_cancelled is not None and is_cancelled():
+                raise Cancelled("cancelled")
+            if progress is not None:
+                progress(f"Legacy Demangler: classifying symbols ({index:,}/{total:,})")
         kind, suffix = _classify(sym, recorded, options)
         if kind is not None:
             classified.append((sym, kind, suffix))
@@ -937,7 +1029,7 @@ def demangle_symbols(
     :func:`revert`.
     """
     options = options_for_view(bv, options)
-    classified, plan, existing, recorded = _plan(bv, options, progress, is_cancelled)
+    classified, plan, existing, recorded = _plan(bv, options, progress, is_cancelled, write=True)
     summary = ApplySummary(
         examined=len(classified), preferences=dict(plan.preferences), schemes_enabled=bool(options.schemes)
     )
@@ -957,6 +1049,12 @@ def demangle_symbols(
             targets.append(_Target(sym, result, suffix, kind, recorded.get((sym.address, sym.raw_name)), rename))
     if not any(target.rename for target in targets) and not (targets and _annotations_enabled(options)):
         return summary
+    # The record of this run must fit (checked before anything changes, not after every rename).
+    keys = {entry.key for entry in existing} | {(target.sym.address, target.sym.raw_name) for target in targets}
+    if len(keys) > state_codec.MAX_ENTRIES:
+        raise StateError(
+            f"too many renamed symbols to record ({len(keys):,} > {state_codec.MAX_ENTRIES:,})"
+        )
     applied: List[state_codec.AppliedName] = []
     done: List[_Target] = []
     seen = set()
@@ -1158,7 +1256,7 @@ def demangle_symbol_at(
     the settings ask for.
     """
     options = options_for_view(bv, options)
-    entries, _ = load_state(bv)
+    entries, _ = _writable_state(bv)
     recorded = _recorded(entries)
     # Proven classes only matter for guessed Delphi prototypes.
     need_classes = options.apply_types and options.guess_prototypes
@@ -1215,12 +1313,18 @@ def demangle_symbol_at(
     return outcome
 
 
+@functools.lru_cache(maxsize=4096)
+def _is_mangled(raw: str, schemes: Tuple[str, ...], strip: bool, extensions: bool) -> bool:
+    """Whether ``raw`` demangles with these options (cached: menus ask again on every right-click)."""
+    return bool(candidates_for(raw, Options(schemes=schemes, strip_underscore=strip, mw_extensions=extensions)))
+
+
 def has_mangled_symbol_at(bv: Any, address: int, options: Optional[Options] = None) -> bool:
     """True if a symbol at ``address`` (or referenced from it) has a legacy mangled name."""
     options = options_for_view(bv, options) if options is not None else _quick_options_for_view(bv)
     for sym in _symbols_near(bv, address):
         raw = _raw_name(sym)
-        if raw is not None and candidates_for(raw, options):
+        if raw is not None and _is_mangled(raw, options.schemes, options.strip_underscore, options.mw_extensions):
             return True
     return False
 
@@ -1262,14 +1366,27 @@ def _revert_type(bv: Any, entry: state_codec.AppliedName, summary: RevertSummary
         summary.types_kept += 1  # Binary Ninja cannot remove a user prototype
 
 
-def revert(bv: Any) -> RevertSummary:
-    """Undo the renames, comments and types recorded in the view (anything changed since is kept)."""
+def revert(
+    bv: Any, progress: Optional[ProgressCallback] = None, is_cancelled: Optional[CancelCallback] = None
+) -> RevertSummary:
+    """Undo the renames, comments and types recorded in the view (anything changed since is kept).
+
+    ``progress`` receives a status text periodically and ``is_cancelled`` is
+    polled; when it returns true :class:`~.core.errors.Cancelled` is raised
+    and the undoable transaction rolls back what was restored so far.
+    """
     entries, _ = load_state(bv)
     summary = RevertSummary()
     if not entries:
         return summary
+    total = len(entries)
     with _Transaction(bv):
-        for entry in entries:
+        for index, entry in enumerate(entries):
+            if index % APPLY_CHECK_INTERVAL == 0:
+                if is_cancelled is not None and is_cancelled():
+                    raise Cancelled("cancelled")
+                if progress is not None:
+                    progress(f"Legacy Demangler: restoring names ({index:,}/{total:,})")
             if entry.renamed:
                 sym = _find_renamed(bv, entry)
                 if sym is None:
@@ -1301,7 +1418,13 @@ def collect_report(
     classified, plan, _, recorded = _plan(bv, options, progress, is_cancelled)
     rows = []
     seen = set()
-    for sym, kind, suffix in classified:
+    total = len(classified)
+    for index, (sym, kind, suffix) in enumerate(classified):
+        if index % APPLY_CHECK_INTERVAL == 0:
+            if is_cancelled is not None and is_cancelled():
+                raise Cancelled("cancelled")
+            if progress is not None:
+                progress(f"Legacy Demangler: preparing the preview ({index:,}/{total:,})")
         raw = sym.raw_name
         result = plan.results.get(raw)
         if result is None:
@@ -1390,11 +1513,25 @@ def demangler_class(options: Optional[Options] = None) -> type:
     lock = threading.Lock()
     sessions: "collections.OrderedDict[Any, _Session]" = collections.OrderedDict()
     global_options: List[Any] = [None, 0.0]
+    cache: "collections.OrderedDict[Tuple[Any, ...], Tuple[Demangled, ...]]" = collections.OrderedDict()
 
-    @functools.lru_cache(maxsize=AUTOMATIC_CACHE_SIZE)
     def lookup(name: str, schemes: Tuple[str, ...], strip: bool, extensions: bool) -> Tuple[Demangled, ...]:
+        """The plausible demanglings of ``name``; small results are kept (LRU, bounded in count and size)."""
+        key = (name, schemes, strip, extensions)
+        with lock:
+            cached = cache.get(key)
+            if cached is not None:
+                cache.move_to_end(key)
+                return cached
         found = candidates(name, schemes, strip_underscore=strip, extensions=extensions)
-        return tuple(result for result in found if plausible_for_automatic(result))
+        result = tuple(item for item in found if plausible_for_automatic(item))
+        if sum(len(item.full) + len(item.name) + len(item.parameters) for item in result) <= MAX_CACHED_RESULT:
+            with lock:
+                cache[key] = result
+                cache.move_to_end(key)
+                while len(cache) > AUTOMATIC_CACHE_SIZE:
+                    cache.popitem(last=False)
+        return result
 
     def base_options(view: Any, session: Optional[_Session]) -> Options:
         if fixed is not None:
@@ -1471,7 +1608,7 @@ def demangler_class(options: Optional[Options] = None) -> type:
         return result, options_, platform
 
     class LegacyDemangler(bn.Demangler):  # type: ignore[misc]
-        """Legacy C++ demangling (Borland, Delphi, Watcom, CodeWarrior, GNU v2)."""
+        """Legacy C++ demangling (Borland C++, Delphi, CodeWarrior)."""
 
         name = DEMANGLER_NAME
 
@@ -1504,4 +1641,5 @@ def demangler_class(options: Optional[Options] = None) -> type:
                 return None
 
     LegacyDemangler.lookup = staticmethod(lookup)  # type: ignore[attr-defined]
+    LegacyDemangler.lookup_cache = cache  # type: ignore[attr-defined]
     return LegacyDemangler
