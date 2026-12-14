@@ -350,6 +350,20 @@ def test_background_errors_are_reported(bn, plugin, monkeypatch):
     assert not adapter.session_lock(bv).locked()
 
 
+def test_expected_errors_in_background_tasks_are_not_reported_as_unexpected(bn, plugin):
+    plugin.register()
+    bv = _view(bn, ["bar__3fooFi"])
+    record = json.dumps({"version": 2, "applied": []})
+    bv.store_metadata(adapter.STATE_KEY, record)
+    _action(bn, "Demangle All Symbols")["action"](bv)
+    text = bn.message_boxes[-1]["text"]
+    assert text.startswith("Demangle All Symbols: ") and "newer Legacy Demangler" in text
+    assert "failed unexpectedly" not in text
+    assert not bn.log.find("error", "Traceback")
+    assert bv.metadata_store[adapter.STATE_KEY] == record
+    assert not adapter.session_lock(bv).locked()
+
+
 # ------------------------------------------------------------------ messages
 
 

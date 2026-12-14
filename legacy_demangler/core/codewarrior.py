@@ -24,7 +24,10 @@ also decodes:
 * static initializers ``__sinit_<file>``.
 
 Names with an ``@`` anywhere else, and the GNU-only ``__thunk_<n>_`` and
-``_GLOBAL_`` forms, are rejected.
+``_GLOBAL_`` forms, are rejected.  Unlike cwdemangle it also rejects
+malformed lists instead of printing them: a parameter that is only
+qualifiers or is missing (``FiP_v``), and template arguments not separated
+by ``,`` (``Foo<iii>``).
 """
 
 from __future__ import annotations
@@ -223,6 +226,9 @@ class _Demangler:
                 out += arg + arg_post
                 if not rest:
                     break
+                if not rest.startswith(","):
+                    # cwdemangle skips any character here; only a separator is valid.
+                    raise _fail()
                 out += ", "
                 args = rest[1:]
                 self.budget.check(out)
@@ -368,11 +374,19 @@ class _Demangler:
         types: List[Type] = []
         while text:
             self.budget.tick()
+            first = not types
             if result:
                 result += ", "
-            arg, arg_post, text, type_ = self.arg(text)
-            if type_ is not None:
-                types.append(type_)
+            arg, arg_post, rest, type_ = self.arg(text)
+            if type_ is None:
+                # Only an empty list ("F_<return type>") has no type; a lone
+                # qualifier or a missing argument after others is malformed
+                # (cwdemangle prints it as an empty argument).
+                if first and rest == text:
+                    break
+                raise _fail()
+            text = rest
+            types.append(type_)
             result = self.budget.check(result + arg + arg_post)
             if text.startswith("_") or text.startswith(","):
                 break

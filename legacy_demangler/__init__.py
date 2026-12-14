@@ -1,3 +1,3 @@
 """Legacy Demangler: Borland C++, Delphi and CodeWarrior symbol demangling."""
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"

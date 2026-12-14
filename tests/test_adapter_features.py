@@ -1091,3 +1091,86 @@ def test_unexpected_type_errors_are_logged_once(bn, monkeypatch):
     assert adapter.to_bn_type(result, platform) is None
     warnings = bn.log.find("warn", "could not build a type for foo<i>__Fi_v")
     assert warnings == ["could not build a type for foo<i>__Fi_v: TypeError: function() got an unexpected keyword argument"]
+
+
+# ------------------------------------------------- hostile records and names
+
+
+def test_deep_pointer_types_are_unsupported_not_a_recursion_error(bn, monkeypatch):
+    monkeypatch.setattr(adapter, "_type_errors_logged", set())
+    platform = bn.make_platform("windows-x86")
+    shallow = codewarrior.parse_codewarrior("f__F" + "P" * 8 + "i_v")
+    assert str(adapter.to_bn_type(shallow, platform)) == "void (int32_t********)"
+    for name in ("f__F" + "P" * 1000 + "i_v", "g__F" + "P" * 900 + "i_v", "h__F" + ("P" * 1020 + "F") * 15 + "i" + "_v" * 16):
+        assert adapter.to_bn_type(codewarrior.parse_codewarrior(name), platform) is None
+    assert not bn.log.find("warn", "could not build a type")
+    assert adapter._type_errors_logged == set()
+
+
+def test_has_state_remembers_the_answer_for_a_large_record(bn, monkeypatch):
+    from legacy_demangler.core import state
+
+    entry = [0x1000, "bar__3fooFi" + "x" * 100, "foo::bar", "foo::bar(int)", CODEWARRIOR, None]
+    applied = [[0x1000 + index] + entry[1:] for index in range(3000)]
+    record = json.dumps({"version": 1, "applied": applied, "preferences": {}})
+    assert len(record) >= adapter.STATE_MEMO_MIN_LENGTH
+    calls = []
+    real = state.loads
+
+    def counting(text):
+        calls.append(len(text))
+        return real(text)
+
+    monkeypatch.setattr(state, "loads", counting)
+    bv = _view(bn, [])
+    bv.store_metadata(adapter.STATE_KEY, record)
+    assert adapter.has_state(bv) and adapter.has_state(bv) and adapter.has_state(bv)
+    assert len(calls) == 1  # the menu check parsed the large record once
+    # A changed record of the same length is parsed again.
+    newer = record.replace('"version":1', '"version":2').replace('"version": 1', '"version": 2')
+    assert newer != record and len(newer) == len(record)
+    bv.store_metadata(adapter.STATE_KEY, newer)
+    assert not adapter.has_state(bv) and not adapter.has_state(bv)
+    assert len(calls) == 2
+    bv.store_metadata(adapter.STATE_KEY, record)
+    assert adapter.has_state(bv)
+    assert len(calls) == 2
+    # Small records are always parsed (they are cheap).
+    bv.store_metadata(adapter.STATE_KEY, json.dumps({"version": 1, "applied": applied[:1]}))
+    assert adapter.has_state(bv) and adapter.has_state(bv)
+    assert len(calls) == 4
+
+
+def _retained_by(call, count=48):
+    """Bytes still allocated after ``call`` ran on ``count`` long names that the caller then dropped."""
+    import gc
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        for index in range(count):
+            name = "_Z3foo" + "i" * 16_000 + str(index)
+            call(name)
+            del name
+        gc.collect()
+        return tracemalloc.get_traced_memory()[0] - before
+    finally:
+        tracemalloc.stop()
+
+
+def test_name_caches_keep_digests_not_names(bn):
+    adapter._automatic_names.cache_clear()
+    adapter._is_mangled.cache_clear()
+    schemes = Options().schemes
+    cls = adapter.demangler_class(Options())
+    try:
+        # 48 names of 16,000 characters are 768,000 bytes: none of them may stay behind.
+        assert _retained_by(lambda name: adapter._automatic_names(name, False, False)) < 200_000
+        assert _retained_by(lambda name: adapter._is_mangled(name, schemes, False, False)) < 200_000
+        assert _retained_by(lambda name: cls.lookup(name, schemes, False, False)) < 200_000
+        assert len(cls.lookup_cache) == 48  # still cached, by digest
+        assert all(isinstance(key[0], bytes) and len(key[0]) == 16 for key in cls.lookup_cache)
+    finally:
+        adapter._automatic_names.cache_clear()
+        adapter._is_mangled.cache_clear()

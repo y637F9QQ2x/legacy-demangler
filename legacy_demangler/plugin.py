@@ -246,6 +246,10 @@ class _Task(bn.BackgroundTaskThread):
             self.work(self)
         except Cancelled:
             adapter.get_logger(self.bv).log_info(f"{self.title} cancelled; {self.cancelled_text}")
+        except DemangleError as exc:
+            # An anticipated condition (as in the synchronous command wrapper): no traceback.
+            expected = f"{self.title}: {exc}"
+            _on_main_thread(lambda: _message(self.bv, self.title, expected, error=True))
         except Exception as exc:
             adapter.get_logger(self.bv).log_error(f"{self.title} failed:\n{traceback.format_exc()}")
             text = f"{self.title} failed unexpectedly: {exc}"

@@ -41,7 +41,7 @@ from .core.model import (
 )
 from .core.options import AUTO, KEEP, SETTINGS, STRIP, Options
 from .core.plan import Survey, candidates_for, resolve, survey
-from .core.reader import MAX_SYMBOL_LENGTH, automatic_steps
+from .core.reader import MAX_DEPTH, MAX_SYMBOL_LENGTH, automatic_steps
 from .core.report import (
     STATUS_CURRENT,
     STATUS_OTHER,
@@ -98,6 +98,12 @@ MAX_CACHED_RESULT = 2048
 OPTIONS_TTL = 2.0
 #: Open files whose automatic-demangling votes are kept.
 MAX_SESSIONS = 32
+#: Deepest type nesting handed to Binary Ninja (pointer, array and function levels).
+MAX_TYPE_DEPTH = 2 * MAX_DEPTH
+#: Stored records at least this long have the menu's check remembered (keyed by length and hash).
+STATE_MEMO_MIN_LENGTH = 256 * 1024
+#: Records whose menu check is remembered.
+STATE_MEMO_SIZE = 16
 #: Distinct names per file that vote in automatic mode.
 MAX_SESSION_NAMES = 2_000_000
 #: Largest array type built from a name (bytes); larger counts are not applied.
@@ -273,11 +279,44 @@ def automatic_name(result: Demangled, include_parameters: bool) -> List[str]:
 
 
 def _digest(text: str) -> bytes:
-    """A fixed-size stand-in for a name (the cache below keeps digests, not names of up to 64K characters)."""
+    """A fixed-size stand-in for a name (the caches below keep digests, not names of up to 64K characters)."""
     return hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=16).digest()
 
 
-@functools.lru_cache(maxsize=65536)
+class _DigestCache:
+    """A bounded LRU memo of ``function(raw, *flags)`` keyed by the digest of ``raw``, never ``raw`` itself."""
+
+    def __init__(self, function: Callable[..., Any], maxsize: int) -> None:
+        functools.update_wrapper(self, function)
+        self._function = function
+        self._maxsize = maxsize
+        self._data: "collections.OrderedDict[Tuple[Any, ...], Any]" = collections.OrderedDict()
+        self._guard = threading.Lock()
+
+    def __call__(self, raw: str, *flags: Any) -> Any:
+        key = (_digest(raw),) + flags
+        with self._guard:
+            if key in self._data:
+                self._data.move_to_end(key)
+                return self._data[key]
+        value = self._function(raw, *flags)
+        with self._guard:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            while len(self._data) > self._maxsize:
+                self._data.popitem(last=False)
+        return value
+
+    def cache_clear(self) -> None:
+        with self._guard:
+            self._data.clear()
+
+
+def _digest_cache(maxsize: int) -> Callable[[Callable[..., Any]], _DigestCache]:
+    return lambda function: _DigestCache(function, maxsize)
+
+
+@_digest_cache(maxsize=65536)
 def _automatic_names(raw: str, strip: bool, extensions: bool) -> frozenset:
     """Digests (see :func:`_digest`) of every name the automatic demangler can have given ``raw``."""
     names: Set[bytes] = set()
@@ -450,6 +489,7 @@ class _TypeMapper:
         name = (_platform_name(platform) or "").lower()
         self.windows = name.startswith(("windows", "efi", "dos"))
         self.x86 = "x86" in name or "x86" in str(_safe(lambda: self.arch.name, ""))
+        self.depth = 0
 
     # -- values ---------------------------------------------------------------------
 
@@ -507,6 +547,17 @@ class _TypeMapper:
             return type_
 
     def type(self, type_: Type, parameter: bool = False) -> Any:
+        """The Binary Ninja type of ``type_``; deeper than :data:`MAX_TYPE_DEPTH` levels it is unsupported."""
+        self.depth += 1
+        try:
+            if self.depth > MAX_TYPE_DEPTH:
+                # Never rely on RecursionError (which would also be logged as an API change).
+                raise _Unsupported("type is nested too deeply")
+            return self._type(type_, parameter)
+        finally:
+            self.depth -= 1
+
+    def _type(self, type_: Type, parameter: bool) -> Any:
         if isinstance(type_, Named):
             return self.named(type_)
         if isinstance(type_, Pointer):
@@ -783,17 +834,40 @@ def _writable_state(bv: Any) -> Tuple[List[state_codec.AppliedName], Dict[str, s
     return [], {}
 
 
+_state_memo: "collections.OrderedDict[Tuple[type, int, int], bool]" = collections.OrderedDict()
+_state_memo_guard = threading.Lock()
+
+
 def has_state(bv: Any) -> bool:
-    """True if the view holds a record with something to revert (parses the record once)."""
+    """True if the view holds a record with something to revert (parses the record once).
+
+    This is a menu check run on the UI thread whenever a menu is built, so the
+    answer for a large record is remembered by its length and hash: parsing a
+    record of many thousand entries takes seconds.
+    """
     try:
         raw = bv.query_metadata(STATE_KEY)
     except Exception:
         return False
+    key = None
+    if isinstance(raw, (str, bytes)) and len(raw) >= STATE_MEMO_MIN_LENGTH:
+        key = (type(raw), len(raw), hash(raw))
+        with _state_memo_guard:
+            known = _state_memo.get(key)
+            if known is not None:
+                _state_memo.move_to_end(key)
+                return known
     try:
-        return bool(state_codec.loads(raw))
+        result = bool(state_codec.loads(raw))
     except StateError as exc:
         get_logger(bv).log_warn(f"ignoring the stored record: {exc}")
-        return False
+        result = False
+    if key is not None:
+        with _state_memo_guard:
+            _state_memo[key] = result
+            while len(_state_memo) > STATE_MEMO_SIZE:
+                _state_memo.popitem(last=False)
+    return result
 
 
 def _save_state(bv: Any, entries: Sequence[state_codec.AppliedName], preferences: Mapping[str, str]) -> None:
@@ -1314,7 +1388,7 @@ def demangle_symbol_at(
     return outcome
 
 
-@functools.lru_cache(maxsize=4096)
+@_digest_cache(maxsize=4096)
 def _is_mangled(raw: str, schemes: Tuple[str, ...], strip: bool, extensions: bool) -> bool:
     """Whether ``raw`` demangles with these options (cached: menus ask again on every right-click).
 
@@ -1534,7 +1608,8 @@ def demangler_class(options: Optional[Options] = None) -> type:
         # The underscore only changes CodeWarrior names that start with one:
         # one key (and one parse) for every other name.
         strip = bool(strip) and CODEWARRIOR in schemes and len(name) > 1 and name[0] == "_"
-        key = (name, schemes, strip, extensions)
+        # Keyed by a digest: names of up to 16K characters are never kept.
+        key = (_digest(name), schemes, strip, extensions)
         with lock:
             cached = cache.get(key)
             if cached is not None:
@@ -1547,7 +1622,8 @@ def demangler_class(options: Optional[Options] = None) -> type:
         )
         result = tuple(item for item in found if plausible_for_automatic(item))
         with lock:
-            if sum(len(item.full) + len(item.name) + len(item.parameters) for item in result) <= MAX_CACHED_RESULT:
+            size = sum(len(item.full) + len(item.name) + len(item.parameters) + len(item.mangled) for item in result)
+            if size <= MAX_CACHED_RESULT:
                 cache[key] = result
                 cache.move_to_end(key)
                 while len(cache) > AUTOMATIC_CACHE_SIZE:

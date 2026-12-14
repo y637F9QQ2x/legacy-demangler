@@ -230,3 +230,16 @@ def test_qualifier_reader_matches_the_reference():
         samples.append("".join(rng.choice("PRCVUSPPi9Q") for _ in range(rng.randrange(1, 60))))
     for text in samples:
         assert codewarrior._parse_qualifiers(text) == _reference_qualifiers(text), text
+
+
+def test_malformed_parameter_and_template_lists_are_rejected():
+    # cwdemangle prints these as empty arguments or drops characters; they are not valid names.
+    for name in ("f__FiP_v", "f__FP_v", "f__FiC_v", "f__FiA3__v", "x__8Foo<iii>Fv", "x__11Foo<P_P_P_>Fv", "x__6Foo<_>Fv"):
+        with pytest.raises(ParseError):
+            parse_codewarrior(name)
+        assert demangle_codewarrior(name) is None, name
+    # Valid lists are unchanged.
+    assert parse_codewarrior("f__F_v").full == "void f()"
+    assert parse_codewarrior("f__FPCcPi_v").full == "void f(const char*, int*)"
+    assert parse_codewarrior("x__8Foo<i,c>Fv").full == "Foo<int, char>::x()"
+    assert parse_codewarrior("x__9Foo<3,-1>Fv").full == "Foo<3, -1>::x()"
