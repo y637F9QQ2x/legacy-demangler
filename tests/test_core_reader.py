@@ -6,10 +6,14 @@ import pytest
 
 from legacy_demangler.core.errors import LimitExceeded, ParseError
 from legacy_demangler.core.reader import (
+    AUTOMATIC_STEPS_BASE,
+    AUTOMATIC_STEPS_PER_CHAR,
     EOF,
+    MAX_STEPS,
     MAX_SYMBOL_LENGTH,
     Budget,
     ByteReader,
+    automatic_steps,
     check_symbol,
 )
 
@@ -139,3 +143,18 @@ def test_output_checks_charge_work():
     budget = Budget(max_steps=3)
     with pytest.raises(LimitExceeded):
         budget.check("a" * 1024)
+
+
+def test_automatic_steps_grow_with_the_name_up_to_max_steps():
+    assert (AUTOMATIC_STEPS_BASE, AUTOMATIC_STEPS_PER_CHAR) == (4_096, 4)
+    assert automatic_steps(0) == 4_096
+    assert automatic_steps(1) == 4_100
+    assert automatic_steps(173) == 4_788
+    # Even the longest accepted name stays far below the commands' cap.
+    assert automatic_steps(MAX_SYMBOL_LENGTH) == 4_096 + 4 * 16_384 == 69_632 < MAX_STEPS
+    assert automatic_steps(10**9) == MAX_STEPS
+    assert automatic_steps(-5) == AUTOMATIC_STEPS_BASE
+    budget = Budget(max_steps=automatic_steps(10))
+    budget.tick(automatic_steps(10))
+    with pytest.raises(LimitExceeded):
+        budget.tick()

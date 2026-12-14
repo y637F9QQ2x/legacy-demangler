@@ -31,6 +31,7 @@ from .core.model import (
     CC_MSFASTCALL,
     CC_STDCALL,
     BORLAND,
+    CODEWARRIOR,
     DELPHI,
     KIND_DATA,
     SCHEMES,
@@ -40,7 +41,7 @@ from .core.model import (
 )
 from .core.options import AUTO, KEEP, SETTINGS, STRIP, Options
 from .core.plan import Survey, candidates_for, resolve, survey
-from .core.reader import MAX_SYMBOL_LENGTH
+from .core.reader import MAX_SYMBOL_LENGTH, automatic_steps
 from .core.report import (
     STATUS_CURRENT,
     STATUS_OTHER,
@@ -91,7 +92,7 @@ MAX_SYMBOLS = 5_000_000
 #: Symbols renamed between cancellation checks and progress reports.
 APPLY_CHECK_INTERVAL = 512
 AUTOMATIC_CACHE_SIZE = 8192
-#: Largest result (characters of text) the automatic demangler's cache keeps; larger ones are recomputed.
+#: Largest result (characters of text) the automatic demangler's cache keeps; only the latest larger one is kept.
 MAX_CACHED_RESULT = 2048
 #: Seconds the automatic demangler keeps the settings it read.
 OPTIONS_TTL = 2.0
@@ -1315,8 +1316,13 @@ def demangle_symbol_at(
 
 @functools.lru_cache(maxsize=4096)
 def _is_mangled(raw: str, schemes: Tuple[str, ...], strip: bool, extensions: bool) -> bool:
-    """Whether ``raw`` demangles with these options (cached: menus ask again on every right-click)."""
-    return bool(candidates_for(raw, Options(schemes=schemes, strip_underscore=strip, mw_extensions=extensions)))
+    """Whether ``raw`` demangles with these options (cached: menus ask again on every right-click).
+
+    Runs on the UI thread, so each name gets the small step budget of
+    :func:`~.core.reader.automatic_steps`.
+    """
+    options = Options(schemes=schemes, strip_underscore=strip, mw_extensions=extensions)
+    return bool(candidates_for(raw, options, max_steps=automatic_steps(len(raw))))
 
 
 def has_mangled_symbol_at(bv: Any, address: int, options: Optional[Options] = None) -> bool:
@@ -1334,7 +1340,8 @@ def mangled_name_at(bv: Any, address: int, options: Optional[Options] = None) ->
     options = options_for_view(bv, options)
     for sym in _symbols_near(bv, address):
         raw = _raw_name(sym)
-        if raw is not None and candidates_for(raw, options):
+        # The same (cached) check as has_mangled_symbol_at, the command's menu check.
+        if raw is not None and _is_mangled(raw, options.schemes, options.strip_underscore, options.mw_extensions):
             return raw
     return None
 
@@ -1514,23 +1521,39 @@ def demangler_class(options: Optional[Options] = None) -> type:
     sessions: "collections.OrderedDict[Any, _Session]" = collections.OrderedDict()
     global_options: List[Any] = [None, 0.0]
     cache: "collections.OrderedDict[Tuple[Any, ...], Tuple[Demangled, ...]]" = collections.OrderedDict()
+    # The latest result too large for the cache: demangle() usually asks for the
+    # name is_mangled_string() just parsed.  One entry, so memory stays bounded.
+    latest_large: List[Any] = [None, ()]
 
     def lookup(name: str, schemes: Tuple[str, ...], strip: bool, extensions: bool) -> Tuple[Demangled, ...]:
-        """The plausible demanglings of ``name``; small results are kept (LRU, bounded in count and size)."""
+        """The plausible demanglings of ``name``; small results are kept (LRU, bounded in count and size).
+
+        Each name gets the small step budget of :func:`~.core.reader.automatic_steps`:
+        this runs for every symbol while a binary loads.
+        """
+        # The underscore only changes CodeWarrior names that start with one:
+        # one key (and one parse) for every other name.
+        strip = bool(strip) and CODEWARRIOR in schemes and len(name) > 1 and name[0] == "_"
         key = (name, schemes, strip, extensions)
         with lock:
             cached = cache.get(key)
             if cached is not None:
                 cache.move_to_end(key)
                 return cached
-        found = candidates(name, schemes, strip_underscore=strip, extensions=extensions)
+            if latest_large[0] == key:
+                return latest_large[1]
+        found = candidates(
+            name, schemes, strip_underscore=strip, extensions=extensions, max_steps=automatic_steps(len(name))
+        )
         result = tuple(item for item in found if plausible_for_automatic(item))
-        if sum(len(item.full) + len(item.name) + len(item.parameters) for item in result) <= MAX_CACHED_RESULT:
-            with lock:
+        with lock:
+            if sum(len(item.full) + len(item.name) + len(item.parameters) for item in result) <= MAX_CACHED_RESULT:
                 cache[key] = result
                 cache.move_to_end(key)
                 while len(cache) > AUTOMATIC_CACHE_SIZE:
                     cache.popitem(last=False)
+            else:
+                latest_large[0], latest_large[1] = key, result
         return result
 
     def base_options(view: Any, session: Optional[_Session]) -> Options:

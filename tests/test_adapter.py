@@ -382,9 +382,9 @@ def test_menu_checks_remember_the_names_they_examined(bn, monkeypatch):
     calls = []
     real = adapter.candidates_for
 
-    def counting(name, options):
+    def counting(name, options, **kwargs):
         calls.append(name)
-        return real(name, options)
+        return real(name, options, **kwargs)
 
     monkeypatch.setattr(adapter, "candidates_for", counting)
     bv = _view(bn, ["main", "bar__3fooFi"])

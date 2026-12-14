@@ -69,7 +69,7 @@ from .model import (
     Demangled,
     Signature,
 )
-from .reader import Budget, ByteReader, check_symbol
+from .reader import MAX_STEPS, Budget, ByteReader, check_symbol
 
 __all__ = [
     "BorlandName",
@@ -665,13 +665,16 @@ def is_borland_candidate(name: str) -> bool:
     return len(name) > 1 and name[0] == "@" and not name.startswith(("@GUARD@", "@LOCAL@"))
 
 
-def parse_borland_symbol(name: object) -> Tuple[str, BorlandSymbol]:
-    """Parse ``name`` into a :class:`BorlandSymbol` or raise :class:`~.errors.ParseError`."""
+def parse_borland_symbol(name: object, *, max_steps: int = MAX_STEPS) -> Tuple[str, BorlandSymbol]:
+    """Parse ``name`` into a :class:`BorlandSymbol` or raise :class:`~.errors.ParseError`.
+
+    ``max_steps`` caps the parsing work (:class:`~.errors.LimitExceeded` past it).
+    """
     text = check_symbol(name)
     if not is_borland_candidate(text):
         raise ParseError("not a Borland name: no '@' prefix")
     try:
-        return text, _Parser(Budget()).symbol(text)
+        return text, _Parser(Budget(max_steps=max_steps)).symbol(text)
     except _Fail as exc:
         raise ParseError(exc.message, exc.position) from None
     except (RecursionError, MemoryError):

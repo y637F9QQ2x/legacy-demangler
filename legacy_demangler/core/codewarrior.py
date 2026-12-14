@@ -33,10 +33,10 @@ import re
 from types import MappingProxyType
 from typing import List, Optional, Tuple
 
-from .declarator import Chain, Named, Type
+from .declarator import Chain, Named, Type, join_cv
 from .errors import LimitExceeded, ParseError
 from .model import CODEWARRIOR, KIND_DATA, KIND_FUNCTION, KIND_SPECIAL, Demangled, Signature
-from .reader import Budget, check_symbol
+from .reader import MAX_STEPS, Budget, check_symbol
 
 __all__ = ["demangle_codewarrior", "is_codewarrior_candidate", "parse_codewarrior"]
 
@@ -113,6 +113,11 @@ _SOURCE_SUFFIX = re.compile(r"_(cpp|cp|cxx|cc|c)\Z")
 
 _Arg = Tuple[str, str, str, Optional[Type]]
 
+#: Longest accepted run of ``P R C V U S`` codes in front of one type.  Real
+#: types have a handful; the cap keeps hostile runs from costing time.
+MAX_QUALIFIERS = 1_024
+_QUALIFIER_CODES = frozenset("PRCVUS")
+
 
 class _Fail(ParseError):
     """Internal: this input is not a valid CodeWarrior name."""
@@ -123,43 +128,44 @@ def _fail() -> _Fail:
 
 
 def _parse_qualifiers(text: str) -> Tuple[str, str, str, Chain, str]:
-    """``(pre, post, rest, chain, sign)``: the leading ``P R C V U S`` codes of a type."""
-    pre = ""
-    post = ""
-    index = 0
-    chain = Chain()
-    sign = ""
+    """``(pre, post, rest, chain, sign)``: the leading ``P R C V U S`` codes of a type.
+
+    A run of more than :data:`MAX_QUALIFIERS` codes raises
+    :class:`~.errors.LimitExceeded`.  The text and the chain are built in
+    linear time (each pointer goes in front of the earlier ones).
+    """
+    count = 0
     for char in text:
-        if char == "P":
-            if not pre:
-                post = "*" + post
-            else:
-                post = "* " + pre.rstrip() + post
-                pre = ""
-            chain = chain.pointer("*")
-        elif char == "R":
-            if not pre:
-                post = "&" + post
-            else:
-                post = "& " + pre.rstrip() + post
-                pre = ""
-            chain = chain.pointer("&")
-        elif char == "C":
-            pre += "const "
-            chain = chain.qualify("const")
-        elif char == "V":
-            pre += "volatile "
-            chain = chain.qualify("volatile")
-        elif char == "U":
-            pre += "unsigned "
-            sign = "unsigned"
-        elif char == "S":
-            pre += "signed "
-            sign = "signed"
-        else:
+        if char not in _QUALIFIER_CODES:
             break
-        index += 1
-    return pre, post.rstrip(), text[index:], chain, sign
+        count += 1
+        if count > MAX_QUALIFIERS:
+            raise LimitExceeded("type has too many qualifiers")
+    pre: List[str] = []
+    post: List[str] = []  # pieces in reverse order
+    pointers: List[Tuple[str, str]] = []  # (token, qualifiers of that pointer)
+    pending = ""
+    sign = ""
+    for char in text[:count]:
+        if char == "P" or char == "R":
+            token = "*" if char == "P" else "&"
+            post.append(token + " " + "".join(pre).rstrip() if pre else token)
+            pre = []
+            pointers.append((token, pending))
+            pending = ""
+        elif char == "C":
+            pre.append("const ")
+            pending = join_cv(pending, "const")
+        elif char == "V":
+            pre.append("volatile ")
+            pending = join_cv(pending, "volatile")
+        elif char == "U":
+            pre.append("unsigned ")
+            sign = "unsigned"
+        else:  # "S"
+            pre.append("signed ")
+            sign = "signed"
+    return "".join(pre), "".join(reversed(post)).rstrip(), text[count:], Chain.of_pointers(pointers, pending), sign
 
 
 def _parse_digits(text: str) -> Optional[Tuple[int, str]]:
@@ -580,17 +586,18 @@ def _static_initializer(text: str) -> Optional[Demangled]:
     return Demangled(CODEWARRIOR, text, full, full, KIND_SPECIAL, signature=Signature(result=Named("void"), member=False))
 
 
-def parse_codewarrior(name: object, extensions: bool = False) -> Demangled:
+def parse_codewarrior(name: object, extensions: bool = False, *, max_steps: int = MAX_STEPS) -> Demangled:
     """Demangle a CodeWarrior name or raise :class:`~.errors.ParseError`.
 
     ``extensions`` enables the Metrowerks extension types (``__int128``,
-    ``__vec2x32float__``).
+    ``__vec2x32float__``); ``max_steps`` caps the parsing work
+    (:class:`~.errors.LimitExceeded` past it).
     """
     original = check_symbol(name)
     text = original
     if text.startswith(".") and len(text) > 1 and text[1] != ".":
         text = text[1:]  # XCOFF/PEF code entry point
-    budget = Budget()
+    budget = Budget(max_steps=max_steps)
     try:
         special = _static_initializer(text)
         if special is not None:

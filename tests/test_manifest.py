@@ -93,7 +93,7 @@ def test_version(manifest):
     from legacy_demangler import __version__
 
     version = manifest["version"]
-    assert version == "1.0.1" == __version__
+    assert version == "1.0.2" == __version__
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version)
     assert len(version) <= 16
 
@@ -187,7 +187,8 @@ def test_readme_lists_every_setting_key_and_title():
 
 def test_readme_credits_the_prior_art():
     readme = _readme()
-    for name in ("cplus-dem", "Open Watcom", "cwdemangle", "Luke Street", "Agner Fog", "ghidra-borland-demangler"):
+    for name in ("cplus-dem", "Open Watcom", "cwdemangle", "Luke Street", "Agner Fog", "ghidra-borland-demangler",
+                 "Delphinja", "Jordan Wiens"):
         assert name in readme, name
     assert "not affiliated with or endorsed by" in readme
     for variable in ("LEGACY_DEMANGLER_PERF", "BN_PYTHON_DIR"):

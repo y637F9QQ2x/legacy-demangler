@@ -18,6 +18,8 @@ from typing import Optional, Union
 from .errors import LimitExceeded, ParseError
 
 __all__ = [
+    "AUTOMATIC_STEPS_BASE",
+    "AUTOMATIC_STEPS_PER_CHAR",
     "EOF",
     "MAX_DEPTH",
     "MAX_NUMBER_DIGITS",
@@ -26,6 +28,7 @@ __all__ = [
     "MAX_SYMBOL_LENGTH",
     "Budget",
     "ByteReader",
+    "automatic_steps",
     "check_symbol",
 ]
 
@@ -37,6 +40,10 @@ MAX_DEPTH = 64
 MAX_OUTPUT_LENGTH = 65536
 #: Upper bound on parser steps per call (protects against exponential inputs).
 MAX_STEPS = 400_000
+#: Steps every name gets while binaries load and in menu checks (see :func:`automatic_steps`).
+AUTOMATIC_STEPS_BASE = 4_096
+#: Additional steps per character of the name on those paths.
+AUTOMATIC_STEPS_PER_CHAR = 4
 #: Longest run of decimal digits parsed as one number.
 MAX_NUMBER_DIGITS = 18
 
@@ -44,6 +51,17 @@ MAX_NUMBER_DIGITS = 18
 EOF = "\0"
 
 SymbolInput = Union[str, bytes, bytearray, memoryview]
+
+
+def automatic_steps(length: int) -> int:
+    """The step cap for one name of ``length`` characters on the automatic and menu paths.
+
+    Those paths run for every symbol of a binary while it loads, or on the UI
+    thread, so they get a budget proportional to the name instead of
+    :data:`MAX_STEPS`.  Real names need about one step per character; this
+    leaves more than four times that, and never more than :data:`MAX_STEPS`.
+    """
+    return min(MAX_STEPS, AUTOMATIC_STEPS_BASE + AUTOMATIC_STEPS_PER_CHAR * max(0, length))
 
 
 def check_symbol(name: object) -> str:

@@ -17,7 +17,7 @@ union or enum name.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional, Tuple, Union
+from typing import Any, Optional, Sequence, Tuple, Union
 
 __all__ = [
     "ELLIPSIS",
@@ -207,6 +207,16 @@ class Chain:
 
     ops: Tuple[Tuple[Any, ...], ...] = ()
     pending: str = ""
+
+    @classmethod
+    def of_pointers(cls, pointers: Sequence[Tuple[str, str]], pending: str = "") -> "Chain":
+        """A chain of pointers, outermost first: ``(token, qualifiers)`` pairs, then ``pending``.
+
+        The same chain as calling :meth:`pointer` once per pair (after
+        :meth:`qualify` with its qualifiers), built in one step instead of
+        copying the operators for every pointer.
+        """
+        return cls(tuple((_POINTER, token, cv) for token, cv in pointers), pending)
 
     def qualify(self, cv: str) -> "Chain":
         """Qualify the next operator (or the base type) with ``const``/``volatile``."""

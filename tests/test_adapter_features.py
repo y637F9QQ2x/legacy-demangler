@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 
 import pytest
 
 from legacy_demangler import bn_adapter as adapter
+from legacy_demangler.core import borland, codewarrior, delphi, reader
 from legacy_demangler.core.declarator import Array, Named
-from legacy_demangler.core.detector import candidates
+from legacy_demangler.core.detector import candidates, plausible_for_automatic
 from legacy_demangler.core.errors import Cancelled
 from legacy_demangler.core.model import BORLAND, CODEWARRIOR, DELPHI, KIND_DATA, Demangled, Signature
 from legacy_demangler.core.options import (
@@ -22,7 +25,11 @@ from legacy_demangler.core.options import (
     Options,
 )
 from legacy_demangler.core.plan import demangle_one, resolve
+from legacy_demangler.core.reader import MAX_SYMBOL_LENGTH, automatic_steps
 
+#: Wall-clock bounds are opt-in (``LEGACY_DEMANGLER_PERF=1``); the default gate only catches algorithmic blowups.
+PERF = os.environ.get("LEGACY_DEMANGLER_PERF") == "1"
+GATE_SECONDS = 30.0
 #: A Borland name that looks like Delphi code (written as a Delphi path unless the binary says otherwise).
 BUTTON_CLICK = "@Unit1@TForm1@Button1Click$qqrp14System@TObject"
 
@@ -938,6 +945,134 @@ def test_the_automatic_lookup_cache_keeps_only_small_results(bn):
     assert len(cache) == 1
     assert cls.lookup(big, Options().schemes, False, False)
     assert len(cache) == 1
+
+
+# ----------------------------------------------- automatic mode: hostile names
+
+
+def _nested_borland(identifier: str, depth: int = 12) -> str:
+    """Template arguments naming templates naming ...: up to the step cap, the parser re-reads every prefix."""
+    inner = f"@{identifier}$qv"
+    for _ in range(depth):
+        inner = "@%A$ipv$" + inner + "%@g$qv"
+    return inner
+
+
+def _big_borland(identifier: str = "f") -> str:
+    """About 8,500 characters of C++ (and 15,000 of Delphi): too large for the automatic lookup cache."""
+    level = "i"
+    for _ in range(4):
+        level = "pq" + level + "t1" * 3 + "$v"
+    return f"@{identifier}$q" + level + "t1" * 3
+
+
+def _count_candidates(monkeypatch):
+    """Record ``(name, max_steps)`` for every parse the automatic demangler starts."""
+    calls = []
+    real = adapter.candidates
+
+    def counting(name, *args, **kwargs):
+        calls.append((name, kwargs.get("max_steps")))
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(adapter, "candidates", counting)
+    return calls
+
+
+def test_automatic_demangler_bounds_hostile_names(bn, monkeypatch):
+    budgets = []
+
+    class Recording(reader.Budget):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            budgets.append(self)
+
+    for module in (borland, codewarrior, delphi):
+        monkeypatch.setattr(module, "Budget", Recording)
+    calls = _count_candidates(monkeypatch)
+    cls = adapter.demangler_class(Options())
+    cls.register()
+    demangler = bn.Demangler._registered_demanglers[-1]
+    # Before the small budget: about 0.4 s per nested name and 1 s per pointer run, all while a binary loads.
+    hostile = [_nested_borland(f"f{index}") for index in range(50)]
+    hostile += [f"f{index}__F" + "P" * 16_350 + "i_v" for index in range(10)]
+    start = time.perf_counter()
+    for name in hostile:
+        assert len(name) <= MAX_SYMBOL_LENGTH
+        budgets.clear()
+        assert not demangler.is_mangled_string(name)
+        assert demangler.demangle(name, None) is None
+        # The charge that hits the cap may overshoot it once: by one scan of the name or one output check.
+        assert all(budget.steps <= automatic_steps(len(name)) + len(name) + 256 for budget in budgets), name[:40]
+    elapsed = time.perf_counter() - start
+    # Each name is parsed once (both underscore modes and demangle() share the result), with the small budget.
+    assert calls == [(name, automatic_steps(len(name))) for name in hostile]
+    assert elapsed < GATE_SECONDS
+    if PERF:
+        assert elapsed < 1.0
+    # Real names give the same results as with the commands' budget.
+    schemes = Options().schemes
+    for name in ("bar__3fooFi", BUTTON_CLICK, "@Classes@TList@Add$qqrpv", "foo<i>__Fi_v", _big_borland()):
+        expected = tuple(item for item in candidates(name, schemes) if plausible_for_automatic(item))
+        assert expected and cls.lookup(name, schemes, False, False) == expected, name
+
+
+def test_automatic_lookup_parses_a_name_once_unless_the_underscore_matters(bn, monkeypatch):
+    calls = _count_candidates(monkeypatch)
+    cls = adapter.demangler_class(Options())  # leading underscore "auto": both forms are asked for
+    demangler = cls()
+    assert not demangler.is_mangled_string("@Foo@bar$qZ")
+    assert len(cls.lookup_cache) == 1
+    assert [name for name, _ in calls] == ["@Foo@bar$qZ"]
+    # A CodeWarrior name starting with "_" is read both ways.
+    assert demangler.is_mangled_string("___ct__3FooFv")  # valid once the underscore is stripped
+    assert len(cls.lookup_cache) == 3
+    assert [name for name, _ in calls] == ["@Foo@bar$qZ", "___ct__3FooFv", "___ct__3FooFv"]
+    # Without CodeWarrior the underscore changes nothing.
+    borland_only = adapter.demangler_class(Options(schemes=(BORLAND, DELPHI)))
+    assert not borland_only().is_mangled_string("___ct__3FooFv")
+    assert len(borland_only.lookup_cache) == 1
+
+
+def test_automatic_demangle_reuses_the_latest_large_result(bn, monkeypatch):
+    calls = _count_candidates(monkeypatch)
+    cls = adapter.demangler_class(Options())
+    demangler = cls()
+    big, other = _big_borland("f"), _big_borland("g")
+    assert demangler.is_mangled_string(big)
+    assert demangler.demangle(big, None) is not None
+    assert [name for name, _ in calls] == [big]  # demangle() did not parse it again
+    assert len(cls.lookup_cache) == 0  # the cache itself keeps only small results
+    assert demangler.is_mangled_string(other)
+    assert demangler.demangle(big, None) is not None
+    assert [name for name, _ in calls] == [big, other, big]  # only the latest large result is kept
+    assert len(cls.lookup_cache) == 0
+
+
+def test_look_up_here_reuses_the_menu_check(bn, monkeypatch):
+    adapter._is_mangled.cache_clear()
+    calls = []
+    real = adapter.candidates_for
+
+    def counting(name, options, **kwargs):
+        calls.append((name, kwargs.get("max_steps")))
+        return real(name, options, **kwargs)
+
+    monkeypatch.setattr(adapter, "candidates_for", counting)
+    bv = _view(bn, ["main", "bar__3fooFi"], platform="linux-x86", functions=True)
+    bv.add_code_ref(0x1004, 0x1010)
+    hostile = _nested_borland("f")
+    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x1100, hostile))
+    try:
+        assert adapter.has_mangled_symbol_at(bv, 0x1004, Options())  # the menu's is_valid check
+        assert calls == [("bar__3fooFi", automatic_steps(len("bar__3fooFi")))]
+        assert adapter.mangled_name_at(bv, 0x1004, Options()) == "bar__3fooFi"
+        assert len(calls) == 1  # Look Up Mangled Name Here did not parse the name again
+        assert not adapter.has_mangled_symbol_at(bv, 0x1100, Options())
+        assert adapter.mangled_name_at(bv, 0x1100, Options()) is None
+        assert calls[1:] == [(hostile, automatic_steps(len(hostile)))]
+    finally:
+        adapter._is_mangled.cache_clear()
 
 
 # ------------------------------------------------------ unexpected API errors

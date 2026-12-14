@@ -2,12 +2,27 @@
 
 from __future__ import annotations
 
+import os
+import random
+import time
+
 import pytest
 
 import ld_vectors
-from legacy_demangler.core.codewarrior import demangle_codewarrior, is_codewarrior_candidate, parse_codewarrior
+from legacy_demangler.core import codewarrior
+from legacy_demangler.core.codewarrior import (
+    MAX_QUALIFIERS,
+    demangle_codewarrior,
+    is_codewarrior_candidate,
+    parse_codewarrior,
+)
+from legacy_demangler.core.declarator import Chain
 from legacy_demangler.core.errors import LimitExceeded, ParseError
 from legacy_demangler.core.model import CODEWARRIOR, KIND_DATA, KIND_FUNCTION
+
+#: Wall-clock bounds are opt-in (``LEGACY_DEMANGLER_PERF=1``); the default gate only catches algorithmic blowups.
+PERF = os.environ.get("LEGACY_DEMANGLER_PERF") == "1"
+GATE_SECONDS = 30.0
 
 
 @pytest.mark.parametrize("mangled, expected, short", ld_vectors.CODEWARRIOR, ids=[v[0][:60] for v in ld_vectors.CODEWARRIOR])
@@ -156,3 +171,62 @@ def test_deep_pointer_chain_is_fine():
 def test_deep_function_pointer_nesting_is_bounded():
     with pytest.raises(LimitExceeded):
         parse_codewarrior("foo__F" + "PF" * 200 + "v" + "_v" * 200)
+
+
+def test_qualifier_runs_are_capped():
+    assert MAX_QUALIFIERS == 1_024
+    accepted = parse_codewarrior("foo__F" + "P" * MAX_QUALIFIERS + "i")
+    assert accepted.full == "foo(int" + "*" * MAX_QUALIFIERS + ")"
+    for run in ("P" * (MAX_QUALIFIERS + 1), "R" * (MAX_QUALIFIERS + 1), "C" * (MAX_QUALIFIERS + 1), "PC" * 513):
+        with pytest.raises(LimitExceeded):
+            parse_codewarrior("foo__F" + run + "i")
+        assert demangle_codewarrior("foo__F" + run + "i") is None
+
+
+def test_long_qualifier_runs_are_rejected_quickly():
+    # 16 KiB of pointer codes: about a third of a second each before the cap (the text and chain were rebuilt per code).
+    names = ["f__F" + "P" * 16_350 + "i_v", "f<" + "R" * 16_000 + "i>__Fv", "f__F" + ("P" * 1_024 + "i") * 15]
+    start = time.perf_counter()
+    for name in names[:2]:
+        with pytest.raises(LimitExceeded):
+            parse_codewarrior(name)
+    assert parse_codewarrior(names[2]).full.count("*") == 15 * 1_024  # long but legal: built in linear time
+    elapsed = time.perf_counter() - start
+    assert elapsed < GATE_SECONDS
+    if PERF:
+        assert elapsed < 0.1
+
+
+def _reference_qualifiers(text):
+    """The qualifier reader as it was before the cap: one string and one chain rebuilt per code."""
+    pre = ""
+    post = ""
+    index = 0
+    chain = Chain()
+    sign = ""
+    for char in text:
+        if char in "PR":
+            token = "*" if char == "P" else "&"
+            post = (token if not pre else token + " " + pre.rstrip()) + post
+            pre = ""
+            chain = chain.pointer(token)
+        elif char in "CV":
+            word = "const" if char == "C" else "volatile"
+            pre += word + " "
+            chain = chain.qualify(word)
+        elif char in "US":
+            sign = "unsigned" if char == "U" else "signed"
+            pre += sign + " "
+        else:
+            break
+        index += 1
+    return pre, post.rstrip(), text[index:], chain, sign
+
+
+def test_qualifier_reader_matches_the_reference():
+    rng = random.Random(0x51D)
+    samples = ["", "i", "Pi", "PCc", "CPc", "RCPVUi", "SCc", "PRPRi", "CVCVPi", "UUSc"]
+    for _ in range(2_000):
+        samples.append("".join(rng.choice("PRCVUSPPi9Q") for _ in range(rng.randrange(1, 60))))
+    for text in samples:
+        assert codewarrior._parse_qualifiers(text) == _reference_qualifiers(text), text

@@ -16,6 +16,7 @@ from .detector import VoteTally, candidates, choose
 from .errors import Cancelled, ParseError
 from .model import Demangled
 from .options import Options
+from .reader import MAX_STEPS
 
 __all__ = ["Plan", "Survey", "candidates_for", "demangle_one", "resolve", "survey"]
 
@@ -46,13 +47,14 @@ class Plan:
         return len(self.results)
 
 
-def candidates_for(name: object, options: Options) -> List[Demangled]:
+def candidates_for(name: object, options: Options, *, max_steps: int = MAX_STEPS) -> List[Demangled]:
     """:func:`~.detector.candidates` with the schemes and parsing flags of ``options``."""
     return candidates(
         name,
         options.schemes,
         strip_underscore=options.strip_underscore,
         extensions=options.mw_extensions,
+        max_steps=max_steps,
     )
 
 

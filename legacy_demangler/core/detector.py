@@ -35,7 +35,7 @@ from .model import (
     SCHEMES,
     Demangled,
 )
-from .reader import check_symbol
+from .reader import MAX_STEPS, check_symbol
 
 __all__ = [
     "CPP_RUNTIME_NAMES",
@@ -95,6 +95,7 @@ def candidates(
     *,
     strip_underscore: bool = False,
     extensions: bool = False,
+    max_steps: int = MAX_STEPS,
 ) -> List[Demangled]:
     """Every successful demangling of ``name``, in detection order.
 
@@ -104,7 +105,8 @@ def candidates(
     (compilers for COFF/PE x86 and Mach-O prefix every symbol, export tables
     omit the prefix); :func:`_choose_underscore_form` decides which form is
     used.  The results keep the original ``mangled`` text.  ``extensions``
-    enables the Metrowerks extension types.
+    enables the Metrowerks extension types.  ``max_steps`` caps the work of
+    each parse (a name that needs more is not offered).
     """
     enabled = _enabled(schemes)
     try:
@@ -119,11 +121,13 @@ def candidates(
         if scheme in (BORLAND, DELPHI):
             if not borland_done:
                 borland_done = True
-                out.extend(_borland_renderings(text, enabled))
+                out.extend(_borland_renderings(text, enabled, max_steps))
         else:
-            rendered = _codewarrior_renderings(text, extensions)
+            rendered = _codewarrior_renderings(text, extensions, max_steps)
             if strip_underscore and len(text) > 1 and text[0] == "_":
-                stripped = [replace(result, mangled=text) for result in _codewarrior_renderings(text[1:], extensions)]
+                stripped = [
+                    replace(result, mangled=text) for result in _codewarrior_renderings(text[1:], extensions, max_steps)
+                ]
                 rendered = _choose_underscore_form(text, stripped, rendered)
             out.extend(rendered)
     return out
@@ -176,17 +180,17 @@ def _choose_underscore_form(text: str, stripped: List[Demangled], unstripped: Li
     return stripped
 
 
-def _codewarrior_renderings(text: str, extensions: bool) -> List[Demangled]:
+def _codewarrior_renderings(text: str, extensions: bool, max_steps: int = MAX_STEPS) -> List[Demangled]:
     """The CodeWarrior demangling of ``text`` (a list of at most one result)."""
     if not is_codewarrior_candidate(text):
         return []
     try:
-        return [parse_codewarrior(text, extensions)]
+        return [parse_codewarrior(text, extensions, max_steps=max_steps)]
     except ParseError:
         return []
 
 
-def _borland_renderings(text: str, enabled: Tuple[str, ...]) -> List[Demangled]:
+def _borland_renderings(text: str, enabled: Tuple[str, ...], max_steps: int = MAX_STEPS) -> List[Demangled]:
     """Borland and/or Delphi renderings, the likelier one first."""
     if not is_borland_candidate(text):
         return []
@@ -194,7 +198,7 @@ def _borland_renderings(text: str, enabled: Tuple[str, ...]) -> List[Demangled]:
     # because it is too long) is not offered at all, so the Borland and Delphi
     # renderings always vote as a pair.
     try:
-        _, symbol = parse_borland_symbol(text)
+        _, symbol = parse_borland_symbol(text, max_steps=max_steps)
         renderings = []
         if BORLAND in enabled:
             renderings.append(render_borland(text, symbol))

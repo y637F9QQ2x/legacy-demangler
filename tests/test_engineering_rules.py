@@ -275,7 +275,7 @@ def test_text_files_are_utf8_lf_without_bom():
                 raw.decode("utf-8")
 
 
-ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with claude", "anthro" + "pic", "claude" + ".ai")
+ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with cl" + "aude", "anthro" + "pic", "cl" + "aude" + ".ai")
 """Spelled in pieces so that this file does not match itself."""
 
 
@@ -307,17 +307,28 @@ def test_the_readme_credits_the_prior_art():
     with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
         readme = handle.read()
     prior = _section(readme, "## Prior art")
-    for project in ("cplus-dem", "github.com/open-watcom/open-watcom-v2", "github.com/encounter/cwdemangle",
-                    "agner.org/optimize", "github.com/earthsiege2/ghidra-borland-demangler"):
+    flat = " ".join(prior.split())  # independent of line wrapping
+    for project in ("agner.org/optimize", "github.com/encounter/cwdemangle", "github.com/psifertex/delphinja",
+                    "Jordan Wiens", "github.com/earthsiege2/ghidra-borland-demangler", "docs.hex-rays.com",
+                    "github.com/Cuyler36/Ghidra-GameCube-Loader"):
         assert project in prior, project
-    for license_name in ("LGPL", "GPL", "Open Watcom Public License", "CC0-1.0"):
+    for license_name in ("CC0-1.0", "MIT", "Apache-2.0"):
         assert license_name in prior, license_name
-    assert "not affiliated with or endorsed by" in prior
-    assert "No code from GNU libiberty, c++filt, Open Watcom or ghidra-borland-demangler" in prior
-    assert "adaptation of" in prior and "cwdemangle" in prior  # the one reuse is stated plainly
+    assert "not affiliated with or endorsed by" in flat
+    assert "no code or test data from these projects is used" in flat
+    assert "adaptation of" in flat and "cwdemangle" in prior  # the one reuse is stated plainly
+    # Both plugins register a demangler for Borland names: the README says how they coexist.
+    assert "Borland Demangler setting" in flat and "Automatic Demangling setting" in flat
+    # The schemes removed in 1.0.1 are explained, with their reference demanglers, under Limitations.
+    limitations = _section(readme, "## Limitations")
+    for project in ("cplus-dem", "github.com/open-watcom/open-watcom-v2"):
+        assert project in limitations and project not in prior, project
+    for license_name in ("LGPL", "GPL", "Open Watcom Public License"):
+        assert license_name in " ".join(limitations.split()), license_name
     # Credit without comparison: no claims of being first, only, best, better or faster.
     words = {word.strip(".,;:()*`'\"").lower() for word in prior.split()}
     assert not words & {"first", "only", "best", "better", "faster", "superior", "unlike"}
+    assert chr(0x2014) not in readme and chr(0x2013) not in readme  # no em-dash or en-dash
 
 
 def test_test_data_provenance_is_recorded():

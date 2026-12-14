@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ast
+import glob
+import os
+
 import pytest
 
 import ld_vectors
-from legacy_demangler.core import detector
+from legacy_demangler.core import borland, codewarrior, detector, reader
 from legacy_demangler.core.detector import (
     FOREIGN_PREFIXES,
     candidates,
@@ -17,6 +21,7 @@ from legacy_demangler.core.detector import (
     preferred_schemes,
 )
 from legacy_demangler.core.model import BORLAND, CODEWARRIOR, DELPHI, RETIRED_SCHEMES, SCHEMES
+from legacy_demangler.core.reader import MAX_SYMBOL_LENGTH, automatic_steps
 
 
 @pytest.mark.parametrize("mangled, expected, short", ld_vectors.CODEWARRIOR, ids=[v[0][:50] for v in ld_vectors.CODEWARRIOR])
@@ -297,3 +302,46 @@ def test_rendering_errors_never_escape_candidates(monkeypatch):
     monkeypatch.setattr(detector, "render_borland", too_long)
     assert candidates("@Classes@TList@Add$qqrpv", (BORLAND,)) == []
     assert candidates("bar__3fooFi")[0].full == "foo::bar(int)"
+
+
+def _test_suite_literals():
+    """Every string literal of the test suite (all known-answer vectors among them)."""
+    names = set()
+    for path in sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "*.py"))):
+        with open(path, encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        for node in ast.walk(tree):
+            value = node.value if isinstance(node, ast.Constant) else None
+            if isinstance(value, str) and 0 < len(value) <= MAX_SYMBOL_LENGTH:
+                names.add(value)
+    return sorted(names)
+
+
+def test_known_names_fit_the_automatic_budget_with_room_to_spare(monkeypatch):
+    """The small budget of automatic demangling and menu checks changes nothing for real names."""
+    budgets = []
+
+    class Recording(reader.Budget):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            budgets.append(self)
+
+    monkeypatch.setattr(borland, "Budget", Recording)
+    monkeypatch.setattr(codewarrior, "Budget", Recording)
+    vectors = {entry[0] for entry in ld_vectors.CODEWARRIOR}
+    vectors.update(("@Classes@TList@Add$qqrpv", "@System@TObject@Free$qqrv", "@Foo@bar$qqrpqqrpv$v"))
+    accepted = set()
+    for name in _test_suite_literals():
+        for strip in (False, True):
+            for extensions in (False, True):
+                full = candidates(name, strip_underscore=strip, extensions=extensions)
+                if not full:
+                    continue
+                accepted.add(name)
+                budgets.clear()
+                cap = automatic_steps(len(name))
+                assert candidates(name, strip_underscore=strip, extensions=extensions, max_steps=cap) == full, name
+                # Real names need about one step per character: at least four times that is left.
+                assert all(budget.steps * 4 <= cap for budget in budgets), name
+    assert vectors <= accepted
+    assert len(accepted) > 300

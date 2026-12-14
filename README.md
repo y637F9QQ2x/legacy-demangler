@@ -171,12 +171,16 @@ were removed; values stored for them are ignored.
 ## Limitations
 
 - Watcom C++ and GNU g++ 2.x ("GNU v2") names are not demangled. The first
-  release also handled them, but that code followed the reference demanglers
-  of GNU libiberty and Open Watcom (see Prior art) so closely that it has
-  been removed out of respect for their authors and licenses. For those
-  names, please use the original tools: `c++filt --format=gnu` from a GNU
-  Binutils release that still includes the old demangler, or the Open
-  Watcom tools.
+  release also handled them, but that code followed the reference
+  demanglers so closely that it has been removed out of respect for their
+  authors and licenses: GNU libiberty's `cplus-dem.c` (Free Software
+  Foundation, LGPL) and the Open Watcom demangler
+  (`bld/lib_misc/c/demangle.c` in
+  [Open Watcom V2](https://github.com/open-watcom/open-watcom-v2), Sybase
+  Open Watcom Public License 1.0). For those names, please use the
+  original tools: `c++filt --format=gnu` from a
+  [GNU Binutils](https://www.gnu.org/software/binutils/) release (GPL) that
+  still includes the old demangler, or the Open Watcom tools.
 - Only the schemes above are handled. Itanium (`_Z...`) and Microsoft
   (`?...`) names are left to Binary Ninja's own demanglers.
 - Names longer than 16,384 characters, names whose demangled text would be
@@ -199,8 +203,8 @@ were removed; values stored for them are ignored.
 ## Prior art
 
 Legacy Demangler is a small, independent helper, and it owes a great deal
-to the people who studied and documented these name manglings long before
-it. With sincere thanks to:
+to the people who studied and documented these name manglings. With
+sincere thanks to:
 
 - **Agner Fog**, [Calling conventions for different C++ compilers and operating systems](https://www.agner.org/optimize/calling_conventions.pdf):
   its description of the Borland name mangling is the public documentation
@@ -212,23 +216,37 @@ it. With sincere thanks to:
   output; cwdemangle's own test cases serve as its known-answer tests (see
   `tests/PROVENANCE.md`). Any mistakes in the adaptation are this project's,
   not cwdemangle's.
-- **GNU libiberty `cplus-dem.c` and `c++filt`** (Free Software Foundation;
-  libiberty under the LGPL, `c++filt` in
-  [GNU Binutils](https://www.gnu.org/software/binutils/) under the GPL): the
-  reference demangler for GNU g++ 2.x names.
-- **The Open Watcom demangler** (`bld/lib_misc/c/demangle.c` in
-  [Open Watcom V2](https://github.com/open-watcom/open-watcom-v2), Sybase
-  Open Watcom Public License 1.0): the reference demangler for Watcom C++
-  names.
+- **[Delphinja](https://github.com/psifertex/delphinja)** by Jordan Wiens
+  (MIT), a Binary Ninja plugin for Delphi programs that is available in the
+  Extension Manager. It decodes the class metadata and type information
+  that Delphi writes into the code section, applies class structures,
+  names and a typed `Self` from them, registers WARP signature libraries
+  built from the Delphi runtime and registers a demangler for Borland
+  symbol names. For class metadata and runtime signatures in Delphi
+  programs, please use Delphinja. Legacy Demangler works from symbol names
+  alone: it writes Borland names as C++ signatures or as Delphi paths
+  (chosen per binary), also demangles Metrowerks CodeWarrior names, and its
+  commands preview, apply and revert the renames. Both plugins register a
+  Binary Ninja demangler for Borland names, and Binary Ninja gives priority
+  to the demangler registered most recently. To leave these names to one
+  of them while binaries load, turn off the other one's demangler:
+  Delphinja's Borland Demangler setting or Legacy Demangler's Automatic
+  Demangling setting.
 - **[ghidra-borland-demangler](https://github.com/earthsiege2/ghidra-borland-demangler)**
-  by earthsiege2, a Borland C++ demangler for Ghidra.
+  by earthsiege2, a Borland C++ demangler for Ghidra (its repository has no
+  license file).
+- Other tools with demanglers for these schemes:
+  [IDA](https://docs.hex-rays.com/ida-actions/setdemanglednames) by
+  Hex-Rays (commercial), whose built-in demangler handles Borland names,
+  and the CodeWarrior demangler in
+  [Ghidra-GameCube-Loader](https://github.com/Cuyler36/Ghidra-GameCube-Loader)
+  by Cuyler36 (Apache-2.0).
 
-No code from GNU libiberty, c++filt, Open Watcom or ghidra-borland-demangler
-is used, nor any of their test data. Apart from the cwdemangle adaptation
-described above, this implementation follows the public documentation of the
-Borland mangling in Agner Fog's manual. Legacy Demangler is
-not affiliated with or endorsed by the Free Software Foundation, the Open
-Watcom project, Luke Street, earthsiege2 or Agner Fog.
+Apart from the cwdemangle adaptation described above, no code or test data
+from these projects is used; this implementation follows the public
+documentation of the Borland mangling in Agner Fog's manual. Legacy
+Demangler is not affiliated with or endorsed by any of the projects,
+companies or people named here.
 
 ## Development
 

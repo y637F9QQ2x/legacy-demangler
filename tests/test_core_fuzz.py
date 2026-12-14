@@ -8,17 +8,19 @@ random strings over each scheme's alphabet.
 from __future__ import annotations
 
 import random
+import re
 import string
 
 import ld_vectors
 import pytest
 
-from legacy_demangler.core import detector
-from legacy_demangler.core.borland import parse_borland
+from legacy_demangler.core import borland, codewarrior, delphi, detector, reader
+from legacy_demangler.core.borland import parse_borland, parse_borland_symbol
 from legacy_demangler.core.codewarrior import parse_codewarrior
 from legacy_demangler.core.delphi import parse_delphi
 from legacy_demangler.core.errors import ParseError
 from legacy_demangler.core.model import Demangled
+from legacy_demangler.core.reader import automatic_steps
 
 PARSERS = {
     "borland": parse_borland,
@@ -163,3 +165,75 @@ def test_parsers_only_raise_parse_error_on_amplifying_names(scheme):
 def test_bytes_are_decoded_as_ascii():
     assert parse_codewarrior(b"bar__3fooFi").full == "foo::bar(int)"
     assert parse_borland(bytearray(b"@note@raise$qv")).full == "note::raise()"
+
+
+# ------------------------------------------------- the automatic step budget
+
+
+def _nested_borland(depth: int, identifier: str) -> str:
+    """Template arguments naming templates naming ...: the parser re-reads every prefix of the inner names."""
+    inner = f"@{identifier}$qv"
+    for _ in range(depth):
+        inner = "@%A$ipv$" + inner + "%@g$qv"
+    return inner
+
+
+def _hostile_mutations(rng: random.Random):
+    """Bit flips, truncations, long qualifier runs, nested embedded names and inflated length fields."""
+    seeds = SEEDS + [_nested_borland(depth, "f") for depth in range(1, 14)]
+    for _ in range(800):
+        name = rng.choice(seeds)
+        index = rng.randrange(len(name))
+        yield name[:index] + chr(ord(name[index]) ^ (1 << rng.randrange(7))) + name[index + 1 :]
+    for _ in range(400):
+        name = rng.choice(seeds)
+        yield name[: rng.randrange(1, len(name) + 1)]
+    for _ in range(300):
+        run = "".join(rng.choice("PRC") for _ in range(rng.randrange(900, 1_200)))
+        yield rng.choice(("f__F{}i", "_f__F{}i_v", "f<{}i>__Fv", "f__3FooF{}i")).format(run)
+    for index in range(300):
+        name = _nested_borland(rng.randrange(1, 16), f"f{index}")
+        cut = rng.randrange(len(name))
+        yield name if index % 2 else name[:cut] + rng.choice("%$@t") + name[cut:]
+    for _ in range(400):
+        name = rng.choice(seeds)
+        digits = list(re.finditer(r"\d+", name))
+        inflated = str(rng.choice((99, 9_999, 999_999_999, 10**17)))
+        if digits:
+            match = rng.choice(digits)
+            yield name[: match.start()] + inflated + name[match.end() :]
+        else:
+            yield "f__" + inflated + name
+
+
+def test_automatic_budget_holds_on_hostile_mutations(monkeypatch):
+    budgets = []
+
+    class Recording(reader.Budget):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            budgets.append(self)
+
+    for module in (borland, codewarrior, delphi):
+        monkeypatch.setattr(module, "Budget", Recording)
+    names = list(_hostile_mutations(random.Random(SEED)))
+    assert len(names) >= 2_000
+    for text in names:
+        cap = automatic_steps(len(text))
+        # The charge that hits a cap may overshoot it once: by one scan of the name or one output check.
+        limit = cap + len(text) + 256
+        budgets.clear()
+        found = detector.candidates(text, strip_underscore=True, max_steps=cap)
+        assert all(isinstance(result, Demangled) for result in found)
+        assert all(budget.steps <= limit for budget in budgets), text[:60]
+        for parse in (parse_codewarrior, parse_borland_symbol):
+            budgets.clear()
+            try:
+                parse(text, max_steps=cap)
+            except ParseError:  # LimitExceeded included
+                continue
+            except Exception as exc:  # pragma: no cover - this is the failure being tested for
+                pytest.fail(f"{parse.__name__} raised {type(exc).__name__} for {text[:60]!r}: {exc}")
+            # A parse that returns never went past its cap, and the cap was the one asked for.
+            assert all(budget.steps <= budget.max_steps for budget in budgets), text[:60]
+            assert any(budget.max_steps == cap for budget in budgets), text[:60]

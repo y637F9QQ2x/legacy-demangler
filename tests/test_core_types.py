@@ -38,6 +38,13 @@ def test_chain_reads_prefix_codes():
     assert not Chain() and Chain().qualify("const") and Chain().pointer()
 
 
+def test_chain_of_pointers_is_the_chain_of_pointer_calls():
+    step_by_step = Chain().qualify("const").pointer().pointer("&").qualify("volatile")
+    assert Chain.of_pointers([("*", "const"), ("&", "")], "volatile") == step_by_step
+    assert Chain.of_pointers([]) == Chain()
+    assert Chain.of_pointers([("*", "")]).finish(INT) == Pointer(INT)
+
+
 def test_chain_qualifies_any_base():
     assert Chain().qualify("volatile").finish(Pointer(INT)) == Pointer(INT, cv="volatile")
     assert Chain().qualify("const").finish(MemberPointer("A", INT)) == MemberPointer("A", INT, "const")
