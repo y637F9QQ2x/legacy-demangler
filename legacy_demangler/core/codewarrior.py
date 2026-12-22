@@ -213,7 +213,8 @@ class _Demangler:
         if start == -1:
             return text, ""
         end = text.rfind(">")
-        if end < start:
+        if end < start or end != len(text) - 1:
+            # The argument list ends the component: nothing may follow its '>'.
             raise _fail()
         args = text[start + 1 : end]
         head = text[:start]
@@ -241,7 +242,7 @@ class _Demangler:
         if parsed is None:
             raise _fail()
         size, rest = parsed
-        if len(rest) < size:
+        if size == 0 or len(rest) < size:
             raise _fail()
         part = rest[:size]
         if "@" in part:
@@ -257,6 +258,8 @@ class _Demangler:
         if len(text) < 3 or not "0" <= text[1] <= "9":
             raise _fail()
         count = ord(text[1]) - 48
+        if count == 0:
+            raise _fail()
         text = text[2:]
         last = ""
         qualified = ""

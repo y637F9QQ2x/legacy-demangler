@@ -179,3 +179,17 @@ def test_backticks_never_close_a_code_span_early():
             for value in (result.mangled, result.full):
                 outside = outside.replace(report._code(value), "")
         assert "](" not in outside.replace("[0x1000](binaryninja://?expr=0x1000)", "")
+
+
+def test_a_preview_of_part_of_the_view_says_so_and_counts_at_least():
+    rows = [ReportRow(0x1000, parse_codewarrior("foo__Fi"), "foo__Fi", report.STATUS_RENAME)]
+    for text in (
+        render_markdown("T", rows, examined_limit=5_000_000),
+        render_text("T", rows, examined_limit=5_000_000),
+    ):
+        assert "Only the first 5,000,000 symbols of the view were examined." in text
+        assert "At least 1 mangled symbol" in text
+    for text in (render_markdown("T", [], examined_limit=10), render_text("T", [], examined_limit=10)):
+        assert "first 10 symbols" in text
+    for text in (render_markdown("T", rows), render_text("T", rows)):
+        assert "Only the first" not in text and "At least" not in text

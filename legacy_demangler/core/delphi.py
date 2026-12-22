@@ -224,8 +224,9 @@ def delphi_type(type_: Type) -> str:
         return "^" + delphi_type(target)
     if isinstance(type_, Array):
         element = delphi_type(type_.target)
-        if type_.size:
+        if type_.size and int(type_.size) > 0:
             return f"array[0..{int(type_.size) - 1}] of {element}"
+        # No size, or a zero-size array (a0$<type>): no index range to show.
         return f"array of {element}"
     if isinstance(type_, Function):
         return _procedure(type_)

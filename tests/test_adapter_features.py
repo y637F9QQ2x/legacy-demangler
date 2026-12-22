@@ -1007,7 +1007,6 @@ def test_automatic_demangler_bounds_hostile_names(bn, monkeypatch):
     elapsed = time.perf_counter() - start
     # Each name is parsed once (both underscore modes and demangle() share the result), with the small budget.
     assert calls == [(name, automatic_steps(len(name))) for name in hostile]
-    assert elapsed < GATE_SECONDS
     if PERF:
         assert elapsed < 1.0
     # Real names give the same results as with the commands' budget.

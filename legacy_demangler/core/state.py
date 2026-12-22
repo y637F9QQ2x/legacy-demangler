@@ -2,8 +2,10 @@
 
 The record lets the plugin revert its renames later, also in a reopened
 database, and remembers which scheme the binary's names voted for.  Reading
-is tolerant: malformed entries are skipped; unknown versions, wrong shapes
-and oversized records raise :class:`~.errors.StateError`.
+is tolerant: malformed entries are skipped (:func:`load_full_record` returns
+them unchanged, so a command that writes a new record can keep them);
+unknown versions, wrong shapes and oversized records raise
+:class:`~.errors.StateError`.
 
 An entry is ``[address, raw name, short name, full name, scheme, comment]``,
 optionally followed by ``[kind, type]`` when the plugin also applied a type
@@ -37,6 +39,7 @@ __all__ = [
     "AppliedName",
     "NewerStateError",
     "dumps",
+    "load_full_record",
     "load_preferences",
     "load_record",
     "loads",
@@ -130,9 +133,19 @@ def _clean_preferences(value: Any) -> Dict[str, str]:
     }
 
 
-def dumps(entries: Iterable[AppliedName], preferences: Optional[Mapping[str, str]] = None) -> str:
-    """Serialize ``entries`` (at most :data:`MAX_ENTRIES`) and the binary's scheme preferences."""
-    items = [entry.to_json() for entry in entries]
+def dumps(
+    entries: Iterable[AppliedName],
+    preferences: Optional[Mapping[str, str]] = None,
+    unreadable: Sequence[Any] = (),
+) -> str:
+    """Serialize ``entries`` and the binary's scheme preferences.
+
+    ``unreadable`` are entries of an earlier record that could not be read
+    (see :func:`load_full_record`); they are written back unchanged, so a
+    new record never drops them.  At most :data:`MAX_ENTRIES` items in all.
+    """
+    items: List[Any] = [entry.to_json() for entry in entries]
+    items.extend(unreadable)
     if len(items) > MAX_ENTRIES:
         raise StateError(f"too many renamed symbols to record ({len(items)} > {MAX_ENTRIES})")
     record = {
@@ -140,7 +153,10 @@ def dumps(entries: Iterable[AppliedName], preferences: Optional[Mapping[str, str
         "applied": items,
         "preferences": _clean_preferences(dict(preferences or {})),
     }
-    return json.dumps(record, separators=(",", ":"), sort_keys=True)
+    try:
+        return json.dumps(record, separators=(",", ":"), sort_keys=True)
+    except (TypeError, ValueError, RecursionError):
+        raise StateError("the record cannot be written") from None
 
 
 def _record(text: Any) -> Dict[str, Any]:
@@ -173,13 +189,21 @@ def _record(text: Any) -> Dict[str, Any]:
     return data
 
 
-def _entries(data: Mapping[str, Any]) -> List[AppliedName]:
+def _split_entries(data: Mapping[str, Any]) -> Tuple[List[AppliedName], List[Any]]:
+    """``(readable entries, the values of the malformed ones, unchanged)``."""
     out: Dict[Tuple[int, str], AppliedName] = {}
+    unreadable: List[Any] = []
     for value in data["applied"]:
         entry = _entry(value)
-        if entry is not None:
+        if entry is None:
+            unreadable.append(value)
+        else:
             out[entry.key] = entry
-    return list(out.values())
+    return list(out.values()), unreadable
+
+
+def _entries(data: Mapping[str, Any]) -> List[AppliedName]:
+    return _split_entries(data)[0]
 
 
 def loads(text: Any) -> List[AppliedName]:
@@ -202,6 +226,19 @@ def load_record(text: Any) -> Tuple[List[AppliedName], Dict[str, str]]:
         return [], {}
     data = _record(text)
     return _entries(data), _clean_preferences(data.get("preferences"))
+
+
+def load_full_record(text: Any) -> Tuple[List[AppliedName], Dict[str, str], List[Any]]:
+    """:func:`load_record` plus the entries that could not be read, unchanged.
+
+    A command that replaces the record passes them to :func:`dumps`, so a
+    malformed entry is never silently erased.
+    """
+    if text is None or text == "":
+        return [], {}, []
+    data = _record(text)
+    entries, unreadable = _split_entries(data)
+    return entries, _clean_preferences(data.get("preferences")), unreadable
 
 
 def merge(existing: Sequence[AppliedName], added: Sequence[AppliedName]) -> List[AppliedName]:

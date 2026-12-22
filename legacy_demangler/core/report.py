@@ -93,8 +93,11 @@ def _plural(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
-def _summary(rows: Sequence[ReportRow], total: int) -> str:
+def _summary(rows: Sequence[ReportRow], total: int, examined_limit: Optional[int] = None) -> str:
     text = _plural(total, "mangled symbol")
+    if examined_limit is not None:
+        # Only part of the view was examined: the view has at least this many.
+        text = f"Only the first {examined_limit:,} symbols of the view were examined. At least {text}"
     counts = Counter(row.status for row in rows if row.status)
     if counts:
         parts = [f"{counts[status]} {status}" for status in STATUSES if counts[status]]
@@ -110,16 +113,29 @@ def _summary(rows: Sequence[ReportRow], total: int) -> str:
     return text
 
 
-def render_markdown(title: str, rows: Sequence[ReportRow], total: Optional[int] = None, links: bool = True) -> str:
+def _no_names(examined_limit: Optional[int]) -> str:
+    if examined_limit is None:
+        return "No mangled names were found."
+    return f"No mangled names were found in the first {examined_limit:,} symbols of the view (only those were examined)."
+
+
+def render_markdown(
+    title: str,
+    rows: Sequence[ReportRow],
+    total: Optional[int] = None,
+    links: bool = True,
+    examined_limit: Optional[int] = None,
+) -> str:
     """A table of ``rows``; ``total`` is the number of rows before truncation.
 
     With ``links`` addresses are ``binaryninja://?expr=`` links (clickable in
-    a report opened for a view).
+    a report opened for a view).  ``examined_limit``: only that many of the
+    view's symbols were examined (the counts are then lower bounds).
     """
     total = len(rows) if total is None else total
     lines = [f"# {title}", ""]
     if not rows:
-        lines.append("No mangled names were found.")
+        lines.append(_no_names(examined_limit))
         return "\n".join(lines) + "\n"
     shown = rows[:MAX_REPORT_ROWS]
     with_status = any(row.status for row in shown)
@@ -149,7 +165,7 @@ def render_markdown(title: str, rows: Sequence[ReportRow], total: Optional[int] 
         if size > MAX_REPORT_BYTES:
             break
         body.append(line)
-    lines.append(_summary(rows, total))
+    lines.append(_summary(rows, total, examined_limit))
     if total > len(body):
         lines.append(f"Only the first {len(body)} are listed.")
     lines.extend(["", header, rule])
@@ -157,12 +173,14 @@ def render_markdown(title: str, rows: Sequence[ReportRow], total: Optional[int] 
     return "\n".join(lines) + "\n"
 
 
-def render_text(title: str, rows: Sequence[ReportRow], total: Optional[int] = None) -> str:
+def render_text(
+    title: str, rows: Sequence[ReportRow], total: Optional[int] = None, examined_limit: Optional[int] = None
+) -> str:
     """Plain-text version of :func:`render_markdown`."""
     total = len(rows) if total is None else total
     lines = [title, "=" * len(title)]
     if not rows:
-        lines.append("No mangled names were found.")
+        lines.append(_no_names(examined_limit))
         return "\n".join(lines) + "\n"
     shown = rows[:MAX_REPORT_ROWS]
     body: List[str] = []
@@ -186,7 +204,7 @@ def render_text(title: str, rows: Sequence[ReportRow], total: Optional[int] = No
             break
         body.extend(block)
         listed += 1
-    lines.append(_summary(rows, total))
+    lines.append(_summary(rows, total, examined_limit))
     if total > listed:
         lines.append(f"Only the first {listed} are listed.")
     lines.extend(body)

@@ -56,6 +56,7 @@ from .core.report import (
 
 __all__ = [
     "LOGGER_NAME",
+    "STATE_COUNT_KEY",
     "STATE_KEY",
     "UNREADABLE_STATE_KEY",
     "ApplySummary",
@@ -84,6 +85,8 @@ LOGGER_NAME = "Legacy Demangler"
 STATE_KEY = "legacy_demangler.state"
 #: Where an unreadable record is kept before a command replaces it.
 UNREADABLE_STATE_KEY = STATE_KEY + ".unreadable"
+#: How many readable entries the record holds, stored beside it so the menu check never reads the record.
+STATE_COUNT_KEY = STATE_KEY + ".count"
 DEMANGLER_NAME = "LegacyDemangler"
 #: Suffixes Binary Ninja appends to symbol names (import address table entries).
 NAME_SUFFIXES = ("", "@IAT")
@@ -233,17 +236,23 @@ def _quick_options_for_view(bv: Any) -> Options:
 
 
 def _symbols(bv: Any, start: Optional[int] = None, length: Optional[int] = None) -> List[Any]:
+    return _capped_symbols(bv, start, length)[0]
+
+
+def _capped_symbols(bv: Any, start: Optional[int] = None, length: Optional[int] = None) -> Tuple[List[Any], bool]:
+    """``(symbols, truncated)``: at most :data:`MAX_SYMBOLS` symbols, and whether more were left out."""
     if start is None:
         found = _safe(lambda: bv.get_symbols(), [])
     else:
         found = _safe(lambda: bv.get_symbols(start, length), [])
     symbols = list(found or [])
-    if len(symbols) > MAX_SYMBOLS:
+    truncated = len(symbols) > MAX_SYMBOLS
+    if truncated:
         get_logger(bv).log_warn(
             f"the view has {len(symbols):,} symbols; only the first {MAX_SYMBOLS:,} are examined"
         )
         del symbols[MAX_SYMBOLS:]
-    return symbols
+    return symbols, truncated
 
 
 def _raw_name(sym: Any) -> Optional[str]:
@@ -790,40 +799,57 @@ def _type_text(type_: Any) -> str:
 
 def _read_state(
     bv: Any,
-) -> Tuple[List[state_codec.AppliedName], Dict[str, str], Any, Optional[StateError]]:
-    """``(renamed symbols, binary preferences, stored value, error)``; the error is set for an unreadable record."""
+) -> Tuple[List[state_codec.AppliedName], Dict[str, str], Any, Optional[StateError], List[Any]]:
+    """``(renamed symbols, binary preferences, stored value, error, unreadable entries)``.
+
+    The error is set for an unreadable record; the unreadable entries are
+    the malformed entries of a readable one (unchanged, so they can be kept).
+    """
     try:
         raw = bv.query_metadata(STATE_KEY)
     except Exception:
-        return [], {}, None, None
+        return [], {}, None, None, []
     try:
-        entries, preferences = state_codec.load_record(raw)
+        entries, preferences, unreadable = state_codec.load_full_record(raw)
     except StateError as exc:
-        return [], {}, raw, exc
-    return entries, preferences, raw, None
+        return [], {}, raw, exc, []
+    if unreadable:
+        get_logger(bv).log_warn(
+            f"ignored at least {len(unreadable):,} malformed {'entry' if len(unreadable) == 1 else 'entries'} "
+            "of the stored record (they are kept in it)"
+        )
+    return entries, preferences, raw, None, unreadable
+
+
+def _readable_state(bv: Any) -> Tuple[List[state_codec.AppliedName], Dict[str, str], List[Any]]:
+    """:func:`load_state` plus the malformed entries of the record (see :func:`_read_state`)."""
+    entries, preferences, _, error, unreadable = _read_state(bv)
+    if error is not None:
+        get_logger(bv).log_warn(f"ignoring the stored record: {error}")
+    return entries, preferences, unreadable
 
 
 def load_state(bv: Any) -> Tuple[List[state_codec.AppliedName], Dict[str, str]]:
     """``(renamed symbols, binary preferences)`` recorded in the view; empty if none."""
-    entries, preferences, _, error = _read_state(bv)
-    if error is not None:
-        get_logger(bv).log_warn(f"ignoring the stored record: {error}")
+    entries, preferences, _ = _readable_state(bv)
     return entries, preferences
 
 
 _MISSING = object()
 
 
-def _writable_state(bv: Any) -> Tuple[List[state_codec.AppliedName], Dict[str, str]]:
-    """:func:`load_state` for a command that changes the view and then saves a new record.
+def _writable_state(bv: Any) -> Tuple[List[state_codec.AppliedName], Dict[str, str], List[Any]]:
+    """:func:`_readable_state` for a command that changes the view and then saves a new record.
 
     A record written by a newer version of the plugin is never replaced (the
     command stops before changing anything).  Any other unreadable record is
     kept under :data:`UNREADABLE_STATE_KEY` before the new record replaces it.
+    The malformed entries of a readable record are returned so the new
+    record keeps them.
     """
-    entries, preferences, raw, error = _read_state(bv)
+    entries, preferences, raw, error, unreadable = _read_state(bv)
     if error is None:
-        return entries, preferences
+        return entries, preferences, unreadable
     if isinstance(error, state_codec.NewerStateError):
         raise StateError("the stored record was written by a newer Legacy Demangler; update it to change this file")
     logger = get_logger(bv)
@@ -831,7 +857,7 @@ def _writable_state(bv: Any) -> Tuple[List[state_codec.AppliedName], Dict[str, s
     if raw is not None and _safe(lambda: bv.query_metadata(UNREADABLE_STATE_KEY), _MISSING) is _MISSING:
         bv.store_metadata(UNREADABLE_STATE_KEY, raw)
         logger.log_warn(f"the unreadable record was kept as metadata {UNREADABLE_STATE_KEY!r}")
-    return [], {}
+    return [], {}, []
 
 
 _state_memo: "collections.OrderedDict[Tuple[type, int, int], bool]" = collections.OrderedDict()
@@ -839,12 +865,18 @@ _state_memo_guard = threading.Lock()
 
 
 def has_state(bv: Any) -> bool:
-    """True if the view holds a record with something to revert (parses the record once).
+    """True if the view holds a record with something to revert.
 
-    This is a menu check run on the UI thread whenever a menu is built, so the
-    answer for a large record is remembered by its length and hash: parsing a
-    record of many thousand entries takes seconds.
+    This is a menu check run on the UI thread whenever a menu is built, so it
+    reads only the entry count stored beside the record (:data:`STATE_COUNT_KEY`),
+    never the record itself.  A record written without the count (by an
+    earlier version) is parsed once; the answer for a large one is
+    remembered by its length and hash: parsing a record of many thousand
+    entries takes seconds.
     """
+    count = _safe(lambda: bv.query_metadata(STATE_COUNT_KEY))
+    if isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= state_codec.MAX_ENTRIES:
+        return count > 0
     try:
         raw = bv.query_metadata(STATE_KEY)
     except Exception:
@@ -870,11 +902,19 @@ def has_state(bv: Any) -> bool:
     return result
 
 
-def _save_state(bv: Any, entries: Sequence[state_codec.AppliedName], preferences: Mapping[str, str]) -> None:
-    if entries:
-        bv.store_metadata(STATE_KEY, state_codec.dumps(entries, preferences))
+def _save_state(
+    bv: Any,
+    entries: Sequence[state_codec.AppliedName],
+    preferences: Mapping[str, str],
+    unreadable: Sequence[Any] = (),
+) -> None:
+    """Store the record (with the malformed entries of the previous one) and its entry count."""
+    if entries or unreadable:
+        bv.store_metadata(STATE_KEY, state_codec.dumps(entries, preferences, unreadable))
+        bv.store_metadata(STATE_COUNT_KEY, len(entries))
     else:
         _safe(lambda: bv.remove_metadata(STATE_KEY))
+        _safe(lambda: bv.remove_metadata(STATE_COUNT_KEY))
 
 
 def _recorded(entries: Iterable[state_codec.AppliedName]) -> Dict[Tuple[int, str], state_codec.AppliedName]:
@@ -897,6 +937,10 @@ class ApplySummary:
     schemes_enabled: bool = True
     by_scheme: Dict[str, int] = field(default_factory=dict)
     preferences: Dict[str, str] = field(default_factory=dict)
+    #: Malformed entries of the stored record (ignored, kept in the new record).
+    unreadable_entries: int = 0
+    #: The view has more than :data:`MAX_SYMBOLS` symbols; only that many were examined.
+    truncated: bool = False
 
 
 @dataclass
@@ -906,6 +950,8 @@ class RevertSummary:
     comments: int = 0
     types_removed: int = 0
     types_kept: int = 0
+    #: Malformed entries of the stored record (cannot be reverted, kept in the record).
+    unreadable_entries: int = 0
 
 
 def _progress_adapter(progress: Optional[ProgressCallback]) -> Optional[Callable[[int, int], None]]:
@@ -1018,15 +1064,19 @@ def _plan(
     is_cancelled: Optional[CancelCallback],
     write: bool = False,
 ):
-    """``(symbols with their class, plan, recorded entries)`` for every symbol of ``bv``.
+    """``(symbols with their class, plan, recorded entries, recorded by key, unreadable entries, truncated)``.
 
     ``write``: the caller changes the view and saves a new record afterwards
-    (see :func:`_writable_state`).
+    (see :func:`_writable_state`).  ``truncated``: the view has more than
+    :data:`MAX_SYMBOLS` symbols and only that many were examined.
     """
-    entries, _ = _writable_state(bv) if write else load_state(bv)
+    if write:
+        entries, _, unreadable = _writable_state(bv)
+    else:
+        entries, _, unreadable = _readable_state(bv)
     recorded = _recorded(entries)
     classified = []
-    symbols = _symbols(bv)
+    symbols, truncated = _capped_symbols(bv)
     total = len(symbols)
     for index, sym in enumerate(symbols):
         if index % APPLY_CHECK_INTERVAL == 0:
@@ -1038,7 +1088,7 @@ def _plan(
         if kind is not None:
             classified.append((sym, kind, suffix))
     plan = resolve((sym.raw_name for sym, _, _ in classified), options, _progress_adapter(progress), is_cancelled)
-    return classified, plan, entries, recorded
+    return classified, plan, entries, recorded, unreadable, truncated
 
 
 def _status(kind: str, sym: Any, result: Demangled, suffix: str, options: Options) -> str:
@@ -1104,9 +1154,13 @@ def demangle_symbols(
     :func:`revert`.
     """
     options = options_for_view(bv, options)
-    classified, plan, existing, recorded = _plan(bv, options, progress, is_cancelled, write=True)
+    classified, plan, existing, recorded, unreadable, truncated = _plan(bv, options, progress, is_cancelled, write=True)
     summary = ApplySummary(
-        examined=len(classified), preferences=dict(plan.preferences), schemes_enabled=bool(options.schemes)
+        examined=len(classified),
+        preferences=dict(plan.preferences),
+        schemes_enabled=bool(options.schemes),
+        unreadable_entries=len(unreadable),
+        truncated=truncated,
     )
     targets: List[_Target] = []
     for sym, kind, suffix in classified:
@@ -1126,9 +1180,9 @@ def demangle_symbols(
         return summary
     # The record of this run must fit (checked before anything changes, not after every rename).
     keys = {entry.key for entry in existing} | {(target.sym.address, target.sym.raw_name) for target in targets}
-    if len(keys) > state_codec.MAX_ENTRIES:
+    if len(keys) + len(unreadable) > state_codec.MAX_ENTRIES:
         raise StateError(
-            f"too many renamed symbols to record ({len(keys):,} > {state_codec.MAX_ENTRIES:,})"
+            f"too many renamed symbols to record ({len(keys) + len(unreadable):,} > {state_codec.MAX_ENTRIES:,})"
         )
     applied: List[state_codec.AppliedName] = []
     done: List[_Target] = []
@@ -1164,7 +1218,7 @@ def demangle_symbols(
             applied = _apply_types(bv, done, applied, summary, is_cancelled, options.guess_prototypes)
         applied = [entry for entry in applied if _worth_recording(entry)]
         if applied:
-            _save_state(bv, state_codec.merge(existing, applied), plan.preferences)
+            _save_state(bv, state_codec.merge(existing, applied), plan.preferences, unreadable)
     return summary
 
 
@@ -1331,7 +1385,7 @@ def demangle_symbol_at(
     the settings ask for.
     """
     options = options_for_view(bv, options)
-    entries, _ = _writable_state(bv)
+    entries, _, unreadable = _writable_state(bv)
     recorded = _recorded(entries)
     # Proven classes only matter for guessed Delphi prototypes.
     need_classes = options.apply_types and options.guess_prototypes
@@ -1384,7 +1438,7 @@ def demangle_symbol_at(
                 applied.append(entry)
         if applied:
             stored = recorded_preferences or options.effective_preferences(decided)
-            _save_state(bv, state_codec.merge(entries, applied), stored)
+            _save_state(bv, state_codec.merge(entries, applied), stored, unreadable)
     return outcome
 
 
@@ -1456,8 +1510,8 @@ def revert(
     polled; when it returns true :class:`~.core.errors.Cancelled` is raised
     and the undoable transaction rolls back what was restored so far.
     """
-    entries, _ = load_state(bv)
-    summary = RevertSummary()
+    entries, _, unreadable = _readable_state(bv)
+    summary = RevertSummary(unreadable_entries=len(unreadable))
     if not entries:
         return summary
     total = len(entries)
@@ -1479,7 +1533,8 @@ def revert(
                 bv.set_comment_at(entry.address, "")
                 summary.comments += 1
             _revert_type(bv, entry, summary)
-        _safe(lambda: bv.remove_metadata(STATE_KEY))
+        # Malformed entries cannot be reverted: they stay recorded, never silently erased.
+        _save_state(bv, [], {}, unreadable)
     return summary
 
 
@@ -1496,7 +1551,7 @@ def collect_report(
     of the whole command.
     """
     options = options_for_view(bv, options)
-    classified, plan, _, recorded = _plan(bv, options, progress, is_cancelled)
+    classified, plan, _, recorded, _, truncated = _plan(bv, options, progress, is_cancelled)
     rows = []
     seen = set()
     total = len(classified)
@@ -1527,7 +1582,12 @@ def collect_report(
         rows.append(ReportRow(address, result, current, _status(kind, sym, result, suffix, options), type_text, comment))
     rows.sort(key=lambda row: (-1 if row.address is None else row.address, row.result.mangled))
     title = "Legacy Demangler: Mangled Symbols"
-    return render_markdown(title, rows), render_text(title, rows), len(rows)
+    examined = MAX_SYMBOLS if truncated else None
+    return (
+        render_markdown(title, rows, examined_limit=examined),
+        render_text(title, rows, examined_limit=examined),
+        len(rows),
+    )
 
 
 def describe_name(

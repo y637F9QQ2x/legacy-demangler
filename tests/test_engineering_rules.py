@@ -344,3 +344,67 @@ def test_the_fake_api_is_the_one_under_test():
 
     assert getattr(binaryninja, "FAKE", False)
     assert os.path.abspath(binaryninja.__file__).startswith(os.path.join(ROOT, "tests", "fake_binaryninja"))
+
+
+_CLOCKS = ("perf_counter", "process_time", "monotonic", "time")
+
+
+def _clock_names(tree: ast.AST) -> set:
+    """Names assigned from an expression that reads a clock (``elapsed = time.perf_counter() - start``)."""
+    names = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        reads_clock = any(
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr in _CLOCKS
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "time"
+            for call in ast.walk(node.value)
+        )
+        if reads_clock and isinstance(node.value, ast.BinOp):
+            names.update(target.id for target in node.targets if isinstance(target, ast.Name))
+    return names
+
+
+def _ungated_timing_asserts(tree: ast.AST) -> list:
+    clocks = _clock_names(tree)
+    found = []
+
+    def visit(node: ast.AST, gated: bool) -> None:
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "PERF":
+            for child in node.body:
+                visit(child, True)
+            for child in node.orelse:
+                visit(child, gated)
+            return
+        if isinstance(node, ast.Assert) and not gated:
+            used = {name.id for name in ast.walk(node.test) if isinstance(name, ast.Name)}
+            if used & (clocks | {"GATE_SECONDS"}):
+                found.append(node.lineno)
+        for child in ast.iter_child_nodes(node):
+            visit(child, gated)
+
+    visit(tree, False)
+    return found
+
+
+@pytest.mark.parametrize("path", TEST_FILES, ids=_rel)
+def test_no_elapsed_time_assertion_runs_by_default(path):
+    # Shared CI runners under coverage are several times slower than a dev box:
+    # every clock comparison is opt-in (LEGACY_DEMANGLER_PERF=1).
+    assert _ungated_timing_asserts(_tree(path)) == []
+
+
+def test_the_timing_guard_finds_an_ungated_assertion():
+    source = (
+        "import time\n"
+        "def test_x():\n"
+        "    start = time.perf_counter()\n"
+        "    elapsed = time.perf_counter() - start\n"
+        "    assert elapsed < 30.0\n"
+        "    if PERF:\n"
+        "        assert elapsed < 0.1\n"
+    )
+    assert _ungated_timing_asserts(ast.parse(source)) == [5]

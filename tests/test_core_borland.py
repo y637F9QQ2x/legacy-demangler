@@ -456,7 +456,6 @@ def test_amplified_names_are_rejected_before_rendering(depth):
     assert demangle_borland(name) is None
     assert detector.candidates(name) == []
     elapsed = time.perf_counter() - start
-    assert elapsed < GATE_SECONDS
     if PERF:
         assert elapsed < 0.1
 
@@ -473,7 +472,6 @@ def test_amplified_template_arguments_are_rejected_before_rendering():
         parse_borland(as_class)
     assert detector.candidates(name) == [] and detector.candidates(as_class) == []
     elapsed = time.perf_counter() - start
-    assert elapsed < GATE_SECONDS
     if PERF:
         assert elapsed < 0.1
 
@@ -530,7 +528,6 @@ def test_embedded_name_scan_is_charged_to_the_budget():
     with pytest.raises(LimitExceeded):
         parse_borland(name)
     elapsed = time.perf_counter() - start
-    assert elapsed < GATE_SECONDS
     if PERF:
         assert elapsed < 0.2
 

@@ -225,3 +225,37 @@ def test_records_written_by_the_first_release_stay_revertible():
     # A new record written over it keeps those entries.
     added = AppliedName(0x1030, "@Foo@bar$qv", "Foo::bar", "Foo::bar()", "borland")
     assert loads(dumps(merge(entries, [added]), preferences)) == entries + [added]
+
+
+def test_malformed_entries_are_returned_unchanged_and_written_back():
+    from legacy_demangler.core.state import load_full_record, load_record
+
+    bad = [[1, 2], [0x401000, "x", "x", "x", "no-such-scheme", None], {"not": "a list"}, [-1, "a", "a", "a", "borland", None]]
+    text = json.dumps({"version": 1, "applied": [ENTRY.to_json()] + bad, "preferences": {"borland": "delphi"}})
+    entries, preferences, unreadable = load_full_record(text)
+    assert entries == [ENTRY] and preferences == {"borland": "delphi"}
+    assert unreadable == bad
+    # load_record is unchanged: readable entries only.
+    assert load_record(text) == ([ENTRY], {"borland": "delphi"})
+    assert load_full_record(None) == ([], {}, []) and load_full_record("") == ([], {}, [])
+    # A new record keeps them, after the readable entries.
+    again = dumps([ENTRY, OTHER], preferences, unreadable)
+    assert json.loads(again)["applied"][2:] == bad
+    assert load_full_record(again) == ([ENTRY, OTHER], {"borland": "delphi"}, bad)
+
+
+def test_kept_malformed_entries_count_towards_the_entry_limit(monkeypatch):
+    from legacy_demangler.core import state
+
+    monkeypatch.setattr(state, "MAX_ENTRIES", 2)
+    assert state.dumps([ENTRY], None, [[0]])
+    with pytest.raises(StateError):
+        state.dumps([ENTRY, OTHER], None, [[0]])
+
+
+def test_an_unwritable_kept_value_raises_the_state_error():
+    deep = []
+    for _ in range(100_000):
+        deep = [deep]
+    with pytest.raises(StateError):
+        dumps([ENTRY], None, [deep])

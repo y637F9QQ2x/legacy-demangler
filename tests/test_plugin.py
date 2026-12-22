@@ -414,6 +414,19 @@ def test_summary_with_everything(plugin):
     assert "GNU" not in legacy and "written as" not in legacy
 
 
+def test_summaries_report_skipped_symbols_and_malformed_record_entries(plugin):
+    text = plugin._summary_text(_summary(examined=2, renamed=1, by_scheme={CODEWARRIOR: 1}, truncated=True))
+    assert f"Only the first {adapter.MAX_SYMBOLS:,} symbols of the view were examined" in text
+    text = plugin._summary_text(_summary(examined=2, unreadable_entries=3))
+    assert "Ignored at least 3 malformed entries of the stored record" in text
+    assert "Ignored at least 1 malformed entry of" in plugin._summary_text(_summary(unreadable_entries=1))
+    plain = plugin._summary_text(_summary(examined=2, renamed=1, by_scheme={CODEWARRIOR: 1}))
+    assert "Only the first" not in plain and "malformed" not in plain
+    reverted = plugin._revert_text(adapter.RevertSummary(restored=2, unreadable_entries=2))
+    assert reverted.startswith("Restored 2 original names.")
+    assert "Ignored at least 2 malformed entries of the stored record" in reverted
+
+
 # ------------------------------------------------- annotations, background work
 
 

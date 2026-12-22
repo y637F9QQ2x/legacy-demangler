@@ -369,6 +369,11 @@ def test_has_state_parses_the_record_once(bn, monkeypatch):
         return json.loads(text, *args, **kwargs)
 
     monkeypatch.setattr(state, "json", SimpleNamespace(loads=loads, dumps=json.dumps))
+    # The menu check reads only the count stored beside the record.
+    assert adapter.has_state(bv) is True
+    assert calls == []
+    # A record written without the count (an earlier version) is parsed once.
+    bv.remove_metadata(adapter.STATE_COUNT_KEY)
     assert adapter.has_state(bv) is True
     assert len(calls) == 1
     calls.clear()
@@ -477,3 +482,120 @@ def test_a_record_written_by_the_first_release_can_still_be_reverted(bn):
     assert all(sym.short_name == sym.raw_name for sym in bv.get_symbols())
     assert bv.get_data_var_at(0x1010) is None
     assert not adapter.has_state(bv)
+
+
+# ------------------------------------------------- malformed record entries
+
+
+_MALFORMED = [[1, 2], [0x2000, "x__Fi", "x", "x(int)", "no-such-scheme", None]]
+
+
+def _record_with_malformed_entries():
+    good = [0x1000, "bar__3fooFi", "foo::bar", "foo::bar(int)", "codewarrior", None]
+    return json.dumps({"version": 1, "applied": [good] + _MALFORMED, "preferences": {}})
+
+
+def test_malformed_record_entries_are_kept_by_every_command_that_writes(bn):
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi"])
+    bv.store_metadata(adapter.STATE_KEY, _record_with_malformed_entries())
+    summary = adapter.demangle_symbols(bv, Options())
+    assert summary.unreadable_entries == 2
+    assert bn.log.find("warn", "ignored at least 2 malformed entries")
+    stored = json.loads(bv.metadata_store[adapter.STATE_KEY])["applied"]
+    assert all(value in stored for value in _MALFORMED)
+    # Demangle Symbol Here keeps them as well.
+    adapter.demangle_symbol_at(bv, 0x1010, Options(add_comments=True))
+    stored = json.loads(bv.metadata_store[adapter.STATE_KEY])["applied"]
+    assert all(value in stored for value in _MALFORMED)
+
+
+def test_revert_keeps_malformed_entries_it_cannot_revert(bn):
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi"])
+    bv.store_metadata(adapter.STATE_KEY, _record_with_malformed_entries())
+    adapter.demangle_symbols(bv, Options())
+    summary = adapter.revert(bv)
+    assert summary.restored == 2 and summary.unreadable_entries == 2
+    assert all(sym.auto for sym in bv.get_symbols())
+    # Only the malformed entries are left: nothing to revert, but nothing erased.
+    assert json.loads(bv.metadata_store[adapter.STATE_KEY])["applied"] == _MALFORMED
+    assert not adapter.has_state(bv)
+    assert adapter.load_state(bv) == ([], {})
+    # The next command keeps them again.
+    adapter.demangle_symbols(bv, Options())
+    stored = json.loads(bv.metadata_store[adapter.STATE_KEY])["applied"]
+    assert all(value in stored for value in _MALFORMED) and adapter.has_state(bv)
+
+
+def test_kept_malformed_entries_count_towards_the_record_limit(bn, monkeypatch):
+    from legacy_demangler.core import state
+    from legacy_demangler.core.errors import StateError
+
+    monkeypatch.setattr(state, "MAX_ENTRIES", 3)
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi"])
+    record = _record_with_malformed_entries()
+    bv.store_metadata(adapter.STATE_KEY, record)
+    with pytest.raises(StateError, match="too many renamed symbols"):
+        adapter.demangle_symbols(bv, Options())
+    assert bv.symbol_calls == [] and bv.metadata_store[adapter.STATE_KEY] == record
+
+
+# ------------------------------------------------------- menu check cost
+
+
+def test_has_state_never_reads_the_record_when_the_count_is_stored(bn):
+    bv = _view(bn, ["bar__3fooFi"])
+    adapter.demangle_symbols(bv, Options())
+    assert bv.metadata_store[adapter.STATE_COUNT_KEY] == 1
+    reads = []
+    real = bv.query_metadata
+
+    def query(key):
+        reads.append(key)
+        return real(key)
+
+    bv.query_metadata = query
+    assert adapter.has_state(bv) is True
+    assert reads == [adapter.STATE_COUNT_KEY]
+    bv.query_metadata = real
+    adapter.revert(bv)
+    assert adapter.STATE_COUNT_KEY not in bv.metadata_store and adapter.STATE_KEY not in bv.metadata_store
+    assert not adapter.has_state(bv)
+
+
+def test_undo_restores_the_record_and_its_count_together(bn):
+    bv = _view(bn, ["bar__3fooFi"])
+    adapter.demangle_symbols(bv, Options())
+    adapter.revert(bv)
+    assert not adapter.has_state(bv)
+    bv.undo()
+    assert adapter.has_state(bv)
+
+
+@pytest.mark.parametrize("count", [True, -1, "1", 1.0, None])
+def test_an_invalid_count_falls_back_to_reading_the_record(bn, count):
+    bv = _view(bn, ["bar__3fooFi"])
+    adapter.demangle_symbols(bv, Options())
+    if count is None:
+        bv.remove_metadata(adapter.STATE_COUNT_KEY)
+    else:
+        bv.store_metadata(adapter.STATE_COUNT_KEY, count)
+    assert adapter.has_state(bv) is True
+
+
+# ------------------------------------------------------- symbol limit
+
+
+def test_the_symbol_limit_is_reported_not_only_logged(bn, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_SYMBOLS", 2)
+    bv = _view(bn, ["bar__3fooFi", "foo__Fi", "baz__Fi"])
+    markdown, plain, count = adapter.collect_report(bv, Options())
+    assert count == 2
+    for text in (markdown, plain):
+        assert "Only the first 2 symbols of the view were examined." in text and "At least 2" in text
+    summary = adapter.demangle_symbols(bv, Options())
+    assert summary.truncated and summary.renamed == 2
+    assert bn.log.find("warn", "only the first 2 are examined")
+    monkeypatch.setattr(adapter, "MAX_SYMBOLS", 10)
+    assert not adapter.demangle_symbols(bv, Options()).truncated
+    markdown, plain, _ = adapter.collect_report(bv, Options())
+    assert "Only the first" not in markdown and "Only the first" not in plain

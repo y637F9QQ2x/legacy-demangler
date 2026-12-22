@@ -93,7 +93,7 @@ def test_version(manifest):
     from legacy_demangler import __version__
 
     version = manifest["version"]
-    assert version == "1.0.3" == __version__
+    assert version == "1.0.4" == __version__
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version)
     assert len(version) <= 16
 
@@ -114,8 +114,44 @@ def test_license_matches_file(manifest):
 
 
 def test_root_files_exist():
-    for name in ("plugin.json", "LICENSE", "README.md", "__init__.py", "pyproject.toml", ".gitignore"):
+    for name in (
+        "plugin.json",
+        "LICENSE",
+        "README.md",
+        "__init__.py",
+        "pyproject.toml",
+        ".gitignore",
+        ".gitattributes",
+        os.path.join(".github", "workflows", "ci.yml"),
+        os.path.join(".github", "workflows", "release.yml"),
+    ):
         assert os.path.isfile(os.path.join(ROOT, name)), name
+
+
+def _read_bytes(*parts):
+    with open(os.path.join(ROOT, *parts), "rb") as handle:
+        return handle.read()
+
+
+def test_gitattributes_forces_lf():
+    # Without it the CRLF LICENSE test fails on windows-latest.
+    assert _read_bytes(".gitattributes") == b"* text=auto eol=lf\n"
+
+
+def test_ci_matrix_is_ubuntu_and_windows_on_python_310_to_313():
+    ci = _read_bytes(".github", "workflows", "ci.yml").decode("utf-8")
+    # macOS runners are scarce: a cancelled macOS job fails the whole run.
+    assert "macos" not in ci.lower()
+    assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
+    assert "fail-fast: false" in ci
+    assert "python -m coverage run -m pytest tests/" in ci
+    assert "python -m coverage report" in ci
+
+
+def test_release_workflow_is_the_vector35_one():
+    release = _read_bytes(".github", "workflows", "release.yml").decode("utf-8")
+    assert "Vector35/plugin_actions@v1" in release
 
 
 def test_gitignore_entries():

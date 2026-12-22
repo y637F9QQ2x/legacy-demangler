@@ -158,7 +158,29 @@ def _annotation_text(summary: Any) -> str:
     return text
 
 
+def _caveats(summary: Any) -> str:
+    """Sentences about data the command could not examine or read (empty when none)."""
+    text = ""
+    if getattr(summary, "truncated", False):
+        text += (
+            f" Only the first {adapter.MAX_SYMBOLS:,} symbols of the view were examined, "
+            "so more mangled names may remain."
+        )
+    unreadable = getattr(summary, "unreadable_entries", 0)
+    if unreadable:
+        entries = "malformed entry" if unreadable == 1 else "malformed entries"
+        text += (
+            f" Ignored at least {unreadable:,} {entries} of the stored record "
+            "(kept in it, but they cannot be reverted)."
+        )
+    return text
+
+
 def _summary_text(summary: adapter.ApplySummary, options: Optional[Options] = None) -> str:
+    return _summary_body(summary, options) + _caveats(summary)
+
+
+def _summary_body(summary: adapter.ApplySummary, options: Optional[Options] = None) -> str:
     options = options or Options()
     if not summary.schemes_enabled:
         return (
@@ -406,6 +428,7 @@ def _revert_text(summary: adapter.RevertSummary) -> str:
             f"{'was' if summary.types_kept == 1 else 'were'} kept: Binary Ninja cannot remove a user prototype "
             "(use Undo right after a command to discard them)."
         )
+    text += _caveats(summary)
     return text.strip()
 
 
