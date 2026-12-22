@@ -264,6 +264,49 @@ def test_types(bn, raw, scheme, platform, guessed, strict):
     assert (None if type_ is None else str(type_)) == guessed
 
 
+@pytest.mark.parametrize(
+    "raw, platform, guessed",
+    [
+        # Delphi's Win64 compiler keeps the Borland mangling; register, stdcall and
+        # fastcall all are the one Microsoft x64 convention, the platform default.
+        ("@Sysutils@IntToStr$qqri", "windows-x86_64", "void (int32_t)"),
+        ("@Foo@bar$qqsi", "windows-x86_64", "void (int32_t)"),
+        ("@Foo@bar$qqmi", "windows-x86_64", "void (int32_t)"),
+        ("@Unit@F$qqriiii", "windows-x86_64", "void (int32_t, int32_t, int32_t, int32_t)"),
+        ("@Unit@F$qqrd", "windows-x86_64", "void (double)"),
+        ("@k$qpxce", "windows-x86_64", "void (const char*, ...)"),
+        ("@Foo@bar$qqfi", "windows-x86_64", None),  # __fortran
+        ("@k$qg", "windows-x86_64", None),  # x87 long double
+        # Outside 64-bit Windows the Borland conventions stay unsupported.
+        ("@Foo@bar$qqsi", "linux-x86_64", None),
+        ("@Sysutils@IntToStr$qqri", "linux-x86_64", None),
+        ("@Foo@bar$qqmi", "mac-x86_64", None),
+    ],
+)
+def test_win64_borland_conventions(bn, raw, platform, guessed):
+    platform = bn.make_platform(platform, "x86_64", 8, bn.X86_CONVENTIONS)
+    scheme = BORLAND if raw.startswith("@k$") else DELPHI
+    (result,) = [result for result in candidates(raw) if result.scheme == scheme]
+    assert adapter.to_bn_type(result, platform) is None  # the return type is not encoded
+    type_ = adapter.to_bn_type(result, platform, guess_prototypes=True)
+    assert (None if type_ is None else str(type_)) == guessed
+    if type_ is not None:
+        assert type_.calling_convention is None  # the platform default
+
+
+def test_win64_delphi_method_gets_self(bn):
+    platform = bn.make_platform("windows-x86_64", "x86_64", 8, bn.X86_CONVENTIONS)
+    names = ["@System@Classes@TList@$bctr$qqrv", "@System@Classes@TList@Add$qqrpv"]
+    method = resolve(names, Options()).results["@System@Classes@TList@Add$qqrpv"]
+    assert str(adapter.to_bn_type(method, platform, guess_prototypes=True)) == (
+        "void (class System::Classes::TList* this, void*)"
+    )
+    efi = bn.make_platform("efi-x86_64", "x86_64", 8, bn.X86_CONVENTIONS)
+    assert str(adapter.to_bn_type(method, efi, guess_prototypes=True)) == (
+        "void (class System::Classes::TList* this, void*)"
+    )
+
+
 def test_delphi_methods_of_proven_classes(bn):
     """Only a class proven by other names (here its constructor) gives a Delphi routine a Self."""
     platform = bn.make_platform("windows-x86")

@@ -180,7 +180,11 @@ were removed; values stored for them are ignored.
   Open Watcom Public License 1.0). For those names, please use the
   original tools: `c++filt --format=gnu` from a
   [GNU Binutils](https://www.gnu.org/software/binutils/) release (GPL) that
-  still includes the old demangler, or the Open Watcom tools.
+  still includes the old demangler, or the Open Watcom tools. A GNU v2
+  name that is also valid CodeWarrior syntax (such as `foo__Fii` or
+  `next__Q23std8iteratorFv`) is still demangled and shown as CodeWarrior;
+  forms that only GNU v2 uses (such as `__3Foo` or `_$_3Foo`) are left as
+  they are.
 - Only the schemes above are handled. Itanium (`_Z...`) and Microsoft
   (`?...`) names are left to Binary Ninja's own demanglers.
 - Names longer than 16,384 characters, names whose demangled text would be
@@ -193,7 +197,10 @@ were removed; values stored for them are ignored.
   on), for constructors and destructors, for functions returning a class by
   value or taking one before other parameters, or for functions using far,
   huge or `_seg` pointers, pointers to members, x87 `long double` or a
-  calling convention Binary Ninja cannot express on the platform. Arrays of
+  calling convention Binary Ninja cannot express on the platform (on 64-bit
+  Windows, register, `__stdcall` and `__fastcall` are all the platform's
+  default convention, which is used for them; `__fortran` and
+  `__interrupt` stay unsupported there). Arrays of
   unknown size or larger than 16 MiB are not applied either, and data
   symbols get no type.
 - The Borland mangling does not encode return types, and Delphi constructor

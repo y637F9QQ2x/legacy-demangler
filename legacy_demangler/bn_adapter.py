@@ -487,6 +487,9 @@ _SIZED_INTEGER = re.compile(r"(u?)int(\d{1,3})_t")
 _REGISTER_CONVENTIONS = {
     CC_FASTCALL: ("register", "borland", "borland_fastcall", "borlandfastcall", "delphi", "pascal_register"),
 }
+#: Conventions that are all the single Microsoft x64 convention on 64-bit Windows
+#: (``__fortran`` and ``__interrupt`` stay unsupported).
+_WIN64_DEFAULT_CONVENTIONS = frozenset((CC_FASTCALL, CC_STDCALL, CC_MSFASTCALL))
 
 
 class _TypeMapper:
@@ -633,6 +636,11 @@ class _TypeMapper:
             return None
         if not self.x86 or self.address_size != 4:
             if convention == CC_CDECL:
+                return None
+            if self.windows and self.x86 and self.address_size == 8 and convention in _WIN64_DEFAULT_CONVENTIONS:
+                # On 64-bit Windows the compilers (Delphi's dcc64 still writes
+                # Borland names) map register, stdcall and fastcall to the one
+                # Microsoft x64 convention: the platform default.
                 return None
             raise _Unsupported(convention)
         if convention == CC_CDECL:
