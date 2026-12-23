@@ -231,6 +231,25 @@ def test_readme_credits_the_prior_art():
         assert variable in readme, variable
 
 
+def test_readme_names_the_win64_default_conventions():
+    # The Borland "register" convention is spelled __fastcall here, so the list must name
+    # each convention the adapter maps to the Win64 default exactly once, by its keyword.
+    from legacy_demangler import bn_adapter
+    from legacy_demangler.core.borland import CONVENTION_IDS
+
+    readme = " ".join(_readme().split())
+    start = readme.index("(on 64-bit Windows,")
+    sentence = readme[start : readme.index(")", readme.index("stay unsupported there", start)) + 1]
+    keywords = {name for name, convention in CONVENTION_IDS.items()
+                if name is not None and convention in bn_adapter._WIN64_DEFAULT_CONVENTIONS}
+    assert keywords == {"__fastcall", "__stdcall", "__msfastcall"}
+    default_part = sentence[: sentence.index("default convention")]
+    for name in keywords:
+        assert default_part.count(f"`{name}`") == 1, name
+    for name in set(CONVENTION_IDS) - keywords - {None}:
+        assert f"`{name}`" not in default_part and f"`{name}`" in sentence, name
+
+
 def test_readme_documents_the_removed_schemes():
     readme = _readme()
     limitations = readme[readme.index("## Limitations") : readme.index("## Prior art")]

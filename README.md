@@ -198,8 +198,8 @@ were removed; values stored for them are ignored.
   value or taking one before other parameters, or for functions using far,
   huge or `_seg` pointers, pointers to members, x87 `long double` or a
   calling convention Binary Ninja cannot express on the platform (on 64-bit
-  Windows, register, `__stdcall` and `__fastcall` are all the platform's
-  default convention, which is used for them; `__fortran` and
+  Windows, register (`__fastcall`), `__stdcall` and `__msfastcall` all
+  use the platform's default convention; `__fortran` and
   `__interrupt` stay unsupported there). Arrays of
   unknown size or larger than 16 MiB are not applied either, and data
   symbols get no type.
