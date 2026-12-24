@@ -4,8 +4,8 @@ Demangles symbol names from older compilers that Binary Ninja does not
 demangle itself: Borland C++ / C++Builder and Delphi (one mangling, written
 as C++ signatures or as Delphi paths) and Metrowerks CodeWarrior. It renames
 the symbols of the open binary, automatically while the binary loads or with
-the commands under Plugins > Legacy Demangler, can apply prototypes and
-signature comments, and can revert the renames its commands made.
+the commands under Plugins > Legacy Demangler. It can also apply prototypes
+and signature comments, and revert the renames its commands made.
 
 ## Features
 
@@ -197,7 +197,7 @@ were removed; values stored for them are ignored.
 
 - Watcom C++ and GNU g++ 2.x ("GNU v2") names are not demangled. The first
   release also handled them, but that code followed the reference
-  demanglers so closely that it was removed for licensing reasons: GNU
+  demanglers too closely and was removed: GNU
   libiberty's `cplus-dem.c` (Free Software Foundation, LGPL) and the Open
   Watcom demangler (`bld/lib_misc/c/demangle.c` in
   [Open Watcom V2](https://github.com/open-watcom/open-watcom-v2), Sybase
