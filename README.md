@@ -1,8 +1,11 @@
 # Legacy Demangler
 
-Demangles C++ symbol names from older compilers that Binary Ninja does not
-demangle itself: Borland C++ / C++Builder, Delphi and Metrowerks
-CodeWarrior.
+Demangles symbol names from older compilers that Binary Ninja does not
+demangle itself: Borland C++ / C++Builder and Delphi (one mangling, written
+as C++ signatures or as Delphi paths) and Metrowerks CodeWarrior. It renames
+the symbols of the open binary, automatically while the binary loads or with
+the commands under Plugins > Legacy Demangler, can apply prototypes and
+signature comments, and can revert the renames its commands made.
 
 ## Features
 
@@ -20,56 +23,11 @@ CodeWarrior.
     namespaces, `__sinit_` static initializers, the `.` code-entry prefix of
     XCOFF/PEF symbols and, optionally, the Metrowerks extension types
     (`__int128`, `__vec2x32float__`)
-- **Leading underscores.** On 32-bit Windows/DOS (COFF, PE) and Mach-O the
-  compilers prefix every symbol with `_`, but export tables list the names
-  without it. CodeWarrior names are therefore read both ways: a special,
-  constructor, destructor or operator form wins (`__ct__3FooFv` is
-  `Foo::Foo()`, `___ct__3FooFv` too, never `Foo::_ct()`), otherwise the name
-  without the prefix (`_bar__3fooFi` is `foo::bar(int)`), except that a name
-  starting with two underscores is taken as written when it parses that way
-  (`__foo__Fv` is `__foo()`).
-- **Types.** Functions get a prototype (parameters, return type, calling
-  convention, `this` pointer) only when the mangled name determines it
-  completely. That means the name must encode the return type, which only
-  CodeWarrior's template function instances do (and its `__sinit_` static
-  initializers, which always take and return nothing): a function returning a
-  string, dynamic array, interface, Variant, large record or class by value
-  receives its result through a hidden argument the name does not show
-  (Delphi's `IntToStr(Integer)` really takes `(Integer, UnicodeString*)`).
-  For the same reason an encoded class return type gives no prototype, and
-  neither does a structure passed by value before other parameters (its size
-  is unknown, so the later parameters cannot be placed). The setting **Guess
-  Prototypes Without Return Types** (off by default) also builds prototypes
-  for the other functions from their parameter list, leaving the return type
-  to analysis; that guess is wrong for exactly those functions. A function
-  qualified by a class name only gets a prototype when its `this` pointer is
-  certain: `const` methods, conversion operators, and Delphi methods of
-  classes that other names of the binary prove to be classes (a
-  constructor, destructor or virtual table). `Unit.Class.Method` and
-  `Unit.Namespace.Routine` (`System.SysUtils.IntToStr`) look alike, so a
-  Delphi routine never gets a guessed `Self` from its name alone.
-  Constructors and destructors get no prototype, because compilers pass them
-  flags the name does not list. Borland's register convention is only used
-  when Binary Ninja can express it, and far/huge pointers and pointers to
-  members are never guessed. Data symbols get no type: none of these
-  schemes encodes a variable's type.
-- **Automatic demangling** while binaries load (Binary Ninja's `Demangler`
-  interface). Each name is shown as its qualified name plus parameter list
-  (`Classes::TList::Add(void *)`); return types and calling conventions are
-  never part of the name, so the Symbols list keeps the class structure.
-- **Borland names are written per binary.** Every Borland name can be
-  written as a C++ signature or as a Delphi path. Demangle All Symbols and
-  the preview read all of the binary's names first; Demangle Symbol Here and
-  the Look Up commands use the choice Demangle All Symbols recorded for the
-  file, or else read all of the binary's names the same way (in the
-  background). C++Builder-only names (type descriptors, `__cdecl` methods,
-  the C++Builder runtime such as `___CPPdebugHook`) choose C++ signatures and
-  Delphi-only names (linker procedures, `TypeInfo`) Delphi paths; otherwise
-  every name votes for the rendering it looks like. Automatic demangling
-  cannot see the whole binary in advance; it uses the choice recorded by an
-  earlier command on the file, or else the votes of the names seen so far
-  in the file (C++Builder runtime names included), or the Borland Name
-  Style setting.
+- Automatic demangling while binaries load, through Binary Ninja's
+  `Demangler` interface. Each name is shown as its qualified name plus
+  parameter list (`Classes::TList::Add(void *)`); return types and calling
+  conventions are never part of the name, so the Symbols list keeps the class
+  structure.
 - Itanium (`_Z...`) and Microsoft (`?...`) names are never claimed, and
   automatic demangling leaves ordinary C identifiers alone (`tmp__l`,
   `xyz__1a`).
@@ -86,10 +44,75 @@ CodeWarrior.
   names with their own `ParseError`; nothing is executed and no network access
   is made.
 
+### Borland name style
+
+Every Borland name can be written as a C++ signature or as a Delphi path.
+With Borland Name Style set to `auto` (the default), one style is chosen per
+binary. Demangle All Symbols and the preview read all of the binary's names
+first; Demangle Symbol Here and the Look Up commands use the choice Demangle
+All Symbols recorded for the file, or else read all of the binary's names the
+same way (in the background). C++Builder-only names (type descriptors,
+`__cdecl` methods, the C++Builder runtime such as `___CPPdebugHook`) choose
+C++ signatures and Delphi-only names (linker procedures, `TypeInfo`) Delphi
+paths; otherwise every name votes for the rendering it looks like. Automatic
+demangling has to decide each name while the binary loads; the order it
+follows is described under "How automatic demangling and the commands work
+together".
+
+### Leading underscores
+
+On 32-bit Windows/DOS (COFF, PE) and Mach-O the compilers prefix every
+symbol with `_`, but export tables list the names without it. CodeWarrior
+names are therefore read both ways. A special, constructor, destructor or
+operator form wins (`__ct__3FooFv` is `Foo::Foo()`, `___ct__3FooFv` too,
+never `Foo::_ct()`); otherwise the name is read without the prefix
+(`_bar__3fooFi` is `foo::bar(int)`), except that a name starting with two
+underscores is taken as written when it parses that way (`__foo__Fv` is
+`__foo()`).
+
+### Types
+
+Functions get a prototype (parameters, return type, calling convention,
+`this` pointer) only when the mangled name determines it completely. The
+name must then encode the return type, which only CodeWarrior's template
+function instances do (and its `__sinit_` static initializers, which always
+take and return nothing). A function returning a string, dynamic array,
+interface, Variant, large record or class by value receives its result
+through a hidden argument the name does not show: Delphi's
+`IntToStr(Integer)` really takes `(Integer, UnicodeString*)`. For the same
+reason an encoded class return type gives no prototype, and neither does a
+structure passed by value before other parameters, because its size is
+unknown and the later parameters cannot be placed.
+
+The setting Guess Prototypes Without Return Types (off by default) also
+builds prototypes for the other functions from their parameter list and
+lets analysis find the return type. That guess is wrong for exactly the
+functions with a hidden result argument.
+
+A function qualified by a class name gets a prototype only when its `this`
+pointer is certain: `const` methods, conversion operators, and Delphi
+methods of classes that other names of the binary prove to be classes (a
+constructor, destructor or virtual table). `Unit.Class.Method` and
+`Unit.Namespace.Routine` (`System.SysUtils.IntToStr`) look alike, so a
+Delphi routine never gets a guessed `Self` from its name alone.
+Constructors and destructors get no prototype, because compilers pass them
+flags the name does not list.
+
+Borland's register convention is used only where Binary Ninja can express
+it. Functions that use far, huge or `_seg` pointers, pointers to members,
+x87 `long double` or a calling convention Binary Ninja cannot express on the
+platform get no prototype (on 64-bit Windows, register (`__fastcall`),
+`__stdcall` and `__msfastcall` all use the platform's default convention;
+`__fortran` and `__interrupt` stay unsupported there). Arrays of unknown
+size or larger than 16 MiB are skipped as well.
+
+Data symbols get no type, because none of these schemes encodes a
+variable's type.
+
 ## Installation
 
 - **Extension Manager:** `Plugins > Manage Extensions`, search for
-  `Legacy Demangler` and install it (once it is listed there).
+  `Legacy Demangler` and install it.
 - **Manually:** clone or unpack this repository into the Binary Ninja user
   plugin folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
 
@@ -130,17 +153,19 @@ so Revert Demangled Names still restores those.
 
 ### How automatic demangling and the commands work together
 
-Automatic demangling (on by default) names symbols while the binary loads.
-Because it decides each name on its own, a Borland name early in the file
-may be written in a different style from the one the rest of the binary
-turns out to use. Run **Demangle All Symbols** afterwards: it re-resolves the
-automatically demangled names with the votes of the whole binary and only
-renames those whose rendering changes (the report says how many); the others
+Automatic demangling (on by default) names symbols while the binary loads
+and cannot see the whole binary in advance. For a Borland name it uses the
+choice recorded by an earlier command on the file, or else the votes of the
+names seen so far in the file (C++Builder runtime names included), or the
+Borland Name Style setting. A Borland name early in the file may therefore
+be written in a different style from the one the rest of the binary turns
+out to use. Run Demangle All Symbols afterwards: it re-resolves the
+automatically demangled names with the votes of the whole binary and renames
+only those whose rendering changes (the report says how many); the others
 keep their names and get the signature comments and types the settings ask
-for. **Revert Demangled Names** then returns to the automatic names (and
-removes those comments); to see the raw names again, turn Automatic
-Demangling off for that file (open it with **File > Open with Options**) or
-globally.
+for. Revert Demangled Names then returns to the automatic names and removes
+those comments. To see the raw names again, turn Automatic Demangling off for
+that file (open it with File > Open with Options) or globally.
 
 Settings changes apply to the commands at once and to automatic demangling of
 binaries opened afterwards; no restart is needed. Every setting can also be
@@ -172,37 +197,24 @@ were removed; values stored for them are ignored.
 
 - Watcom C++ and GNU g++ 2.x ("GNU v2") names are not demangled. The first
   release also handled them, but that code followed the reference
-  demanglers so closely that it has been removed out of respect for their
-  authors and licenses: GNU libiberty's `cplus-dem.c` (Free Software
-  Foundation, LGPL) and the Open Watcom demangler
-  (`bld/lib_misc/c/demangle.c` in
+  demanglers so closely that it was removed for licensing reasons: GNU
+  libiberty's `cplus-dem.c` (Free Software Foundation, LGPL) and the Open
+  Watcom demangler (`bld/lib_misc/c/demangle.c` in
   [Open Watcom V2](https://github.com/open-watcom/open-watcom-v2), Sybase
-  Open Watcom Public License 1.0). For those names, please use the
-  original tools: `c++filt --format=gnu` from a
+  Open Watcom Public License 1.0). For those names, use
+  `c++filt --format=gnu` from a
   [GNU Binutils](https://www.gnu.org/software/binutils/) release (GPL) that
   still includes the old demangler, or the Open Watcom tools. A GNU v2
   name that is also valid CodeWarrior syntax (such as `foo__Fii` or
   `next__Q23std8iteratorFv`) is still demangled and shown as CodeWarrior;
   forms that only GNU v2 uses (such as `__3Foo` or `_$_3Foo`) are left as
   they are.
-- Only the schemes above are handled. Itanium (`_Z...`) and Microsoft
-  (`?...`) names are left to Binary Ninja's own demanglers.
 - Names longer than 16,384 characters, names whose demangled text would be
   longer than 65,536 characters, names nested more than 64 levels deep and
   names that need more than a fixed amount of parsing work are left as they
-  are. Real compiler output stays far below these limits.
-- Types are only applied when the name determines them completely (see Types
-  above). In particular there is no prototype for functions whose names do
-  not encode the return type (unless Guess Prototypes Without Return Types is
-  on), for constructors and destructors, for functions returning a class by
-  value or taking one before other parameters, or for functions using far,
-  huge or `_seg` pointers, pointers to members, x87 `long double` or a
-  calling convention Binary Ninja cannot express on the platform (on 64-bit
-  Windows, register (`__fastcall`), `__stdcall` and `__msfastcall` all
-  use the platform's default convention; `__fortran` and
-  `__interrupt` stay unsupported there). Arrays of
-  unknown size or larger than 16 MiB are not applied either, and data
-  symbols get no type.
+  are.
+- Prototypes and variable types are applied only in the cases described
+  under Types above.
 - The Borland mangling does not encode return types, and Delphi constructor
   and destructor names are shown as `Create` and `Destroy`, the names Delphi
   uses by convention; the mangled name does not record the original names.
