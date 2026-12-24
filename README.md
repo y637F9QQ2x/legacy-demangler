@@ -197,12 +197,11 @@ were removed; values stored for them are ignored.
 
 - Watcom C++ and GNU g++ 2.x ("GNU v2") names are not demangled. The first
   release also handled them, but that code followed the reference
-  demanglers too closely and was removed: GNU
-  libiberty's `cplus-dem.c` (Free Software Foundation, LGPL) and the Open
-  Watcom demangler (`bld/lib_misc/c/demangle.c` in
+  demanglers, GNU libiberty's `cplus-dem.c` (Free Software Foundation,
+  LGPL) and the Open Watcom demangler (`bld/lib_misc/c/demangle.c` in
   [Open Watcom V2](https://github.com/open-watcom/open-watcom-v2), Sybase
-  Open Watcom Public License 1.0). For those names, use
-  `c++filt --format=gnu` from a
+  Open Watcom Public License 1.0), too closely and was removed. For those
+  names, use `c++filt --format=gnu` from a
   [GNU Binutils](https://www.gnu.org/software/binutils/) release (GPL) that
   still includes the old demangler, or the Open Watcom tools. A GNU v2
   name that is also valid CodeWarrior syntax (such as `foo__Fii` or
